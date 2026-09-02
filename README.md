@@ -1,2 +1,26 @@
 # real_time_10fps_radar_signal_processing_system
 프로젝트2 를 기반으로 윈도잉,전치 ip를 추가하여 pl 영역에서 레이더 처리 파이프라인을 구현
+rtl로 짠 7x7커널로 수정(128 x 128 이미지로 변경)
+radar - udp - 패킷 수신(체크) - dma 구동 - pl - hamming windowing - fft ip - 전치 - hamming windowing - fft ip - cfar ca - dma - 출력
+
+vivado에서 비트스트림을 생성한걸 기반으로 플렛폼을 만든 경우 다음을 진행해야함 C:/Users/kimmi/vitis_work/(Recent Workspaces)/(플렛폼 이름)/ps7_cortexa9_0/standalone_ps7_cortexa9_0/bsp/libsrc/lwip220/src/lwip-2.2.0/contrib/ports/xilinx/netif/xemacpsif_physpeed.c
+를 로컬디스크c or 위치에따라 다른 곳에서 검색후 맨 아래에 
+// Vitis 2025.x lwip220 Linker Error Fix (Dummy Function) 
+void MacConfig_SgmiiPcs(XEmacPs *xemacpsp, u32_t phy_addr) { (void)xemacpsp; (void)phy_addr; } 를 추가해줄것
+
+vitis는 tcp_client 예제 이용하고 main문과 tcp_pref 말고는 수정사항이 없었다 zynq에서 타이머 키는것 진행해야하고 예제에서 필요로하는 설정 조건 맞추는것은 따로 진행해야한다.
+
+---- 추후 수정사항 ----
+
+출력 수단인 UART의 BW가 너무 느리다. 
+고속 UART 도입하거나 cpu하나를 더 깨워서 패킷 수신 전담으로 굴리는것을 고려
+
+pl 로직 자체는 구조적으로 인한 도플러,레인지 축 방향으로 3칸 딜레이 말고는 큰 이상이 없었음, 다만 fft 이후 파워가 side 로브 등으로 퍼지는건 확인함
+패킷 수신은 검사용 함수 check_chirp()를 이용하였을때 아직 패킷 로스가 없는걸 확인 가능했다.
+
+---- 구현 ----
+UDP server 예제 생성
+- vivado에서 dma - 레인지 윈도잉 포트 - fft - 전치 - 도플러 윈도잉 포트 - fft 순으로 axi 통신규격을 고려해서 연결해야한다.
+- main문 변경
+- udp_perf 관련 c와 해더를 제거
+- radar_udp.c와 해더 radar_tcp.c와 해더 생성, tcp는 레이더에 명령을 보내는 용도 , udp는 패킷을 지속적으로 수신받는 용도 
