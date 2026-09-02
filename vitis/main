@@ -1,0 +1,1677 @@
+#include "xparameters.h"
+#include "xparameters_ps.h"
+
+#include "xil_types.h"
+#include "xil_printf.h"
+#include "xil_cache.h"
+#include "xil_exception.h"
+
+#include "xscugic.h"
+#include "xstatus.h"
+
+#include "netif/xadapter.h"
+#include "platform.h"
+
+#include "lwip/init.h"
+#include "lwip/inet.h"
+#include "lwip/priv/tcp_priv.h"
+
+#include "radar_udp.h"
+#include "radar_tcp.h"
+
+#include <string.h>
+
+
+/* =========================================================
+ * Network
+ * ========================================================= */
+
+#define DEFAULT_IP_ADDRESS   "192.168.0.20"
+#define DEFAULT_IP_MASK      "255.255.255.0"
+#define DEFAULT_GW_ADDRESS   "192.168.0.1"
+#include "xil_io.h"
+
+/* Zynq-7000 SLCR */
+#define SLCR_LOCK_ADDR          0xF8000004U
+#define SLCR_UNLOCK_ADDR        0xF8000008U
+#define SLCR_GEM0_CLK_CTRL      0xF8000140U
+
+#define SLCR_LOCK_KEY           0x0000767BU
+#define SLCR_UNLOCK_KEY         0x0000DF0DU
+
+#define MAX_TARGETS  3U
+#define NMS_RADIUS   3
+
+/*
+ * GEM0 clock divider fields
+ * DIV0 = bits [13:8]
+ * DIV1 = bits [25:20]
+ */
+#define GEM_CLK_DIV0_SHIFT      8U
+#define GEM_CLK_DIV1_SHIFT      20U
+#define GEM_CLK_DIV_MASK        \
+    ((0x3FU << GEM_CLK_DIV0_SHIFT) | \
+     (0x3FU << GEM_CLK_DIV1_SHIFT))
+
+
+static void force_gem0_100m_clock(void)
+{
+    u32 reg;
+
+    /*
+     * SLCR unlock
+     */
+    Xil_Out32(SLCR_UNLOCK_ADDR, SLCR_UNLOCK_KEY);
+
+
+    reg = Xil_In32(SLCR_GEM0_CLK_CTRL);
+
+
+    /*
+     * 기존 divider 제거
+     */
+    reg &= ~GEM_CLK_DIV_MASK;
+
+
+    /*
+     * Zynq-7000 100 Mbps
+     *
+     * DIV0 = 8
+     * DIV1 = 5
+     *
+     * 1000 MHz / 8 / 5
+     * = 25 MHz
+     */
+    reg |= (8U << GEM_CLK_DIV0_SHIFT) | (5U << GEM_CLK_DIV1_SHIFT);
+
+    Xil_Out32(SLCR_GEM0_CLK_CTRL, reg);
+
+    /*
+     * SLCR lock
+     */
+    Xil_Out32(SLCR_LOCK_ADDR,SLCR_LOCK_KEY);
+
+    reg = Xil_In32(SLCR_GEM0_CLK_CTRL);
+
+    xil_printf("GEM0 CLK CTRL = 0x%08x\r\n",reg);
+    xil_printf("GEM0 DIV0=%d DIV1=%d\r\n",(reg >> GEM_CLK_DIV0_SHIFT) & 0x3FU,(reg >> GEM_CLK_DIV1_SHIFT) & 0x3FU);
+}
+
+/*
+ * Zynq PS GEM0
+ *
+ * 기존 PLATFORM_EMAC_BASEADDR 대신 직접 사용
+ */
+#define RADAR_EMAC_BASEADDR  XPAR_XEMACPS_0_BASEADDR
+
+
+struct netif server_netif;
+
+
+extern volatile int TcpFastTmrFlag;
+extern volatile int TcpSlowTmrFlag;
+
+
+/*
+ * Xilinx platform에서 제공
+ */
+void platform_enable_interrupts(void);
+
+
+/* =========================================================
+ * AXI DMA
+ * ========================================================= */
+
+#define AXI_DMA_BASEADDR0     XPAR_AXI_DMA_0_BASEADDR
+
+
+#define MM2S_DMACR_OFFSET     0x00U
+#define MM2S_DMASR_OFFSET     0x04U
+#define MM2S_SA_OFFSET        0x18U
+#define MM2S_LENGTH_OFFSET    0x28U
+
+
+#define S2MM_DMACR_OFFSET     0x30U
+#define S2MM_DMASR_OFFSET     0x34U
+#define S2MM_DA_OFFSET        0x48U
+#define S2MM_LENGTH_OFFSET    0x58U
+
+
+/* =========================================================
+ * DMA Control / Status bits
+ * ========================================================= */
+
+#define DMACR_RS_BIT              (1U << 0)
+#define DMACR_RESET_BIT           (1U << 2)
+
+#define DMACR_IOC_IRQ_EN_BIT      (1U << 12)
+#define DMACR_ERR_IRQ_EN_BIT      (1U << 14)
+
+
+#define DMASR_IOC_IRQ_BIT         (1U << 12)
+
+/*
+ * IRQ_IOC / IRQ_DELAY / IRQ_ERR
+ */
+#define DMASR_IRQ_MASK            0x00007000U
+
+/*
+ * DMA error 관련 status bits
+ */
+#define DMASR_ERR_IRQ_MASK        0x00004770U
+
+
+/* =========================================================
+ * DMA interrupt ID
+ *
+ * Vivado 연결 기준
+ * ========================================================= */
+
+#define DMA_MM2S_INT_ID           61U
+#define DMA_S2MM_INT_ID           62U
+
+
+/* =========================================================
+ * GIC base address
+ * ========================================================= */
+
+#define GIC_CPU_BASEADDR   XPAR_SCUGIC_CPU_BASEADDR
+#define GIC_DIST_BASEADDR  XPAR_SCUGIC_DIST_BASEADDR
+
+
+/* =========================================================
+ * DMA register pointers
+ * ========================================================= */
+
+static volatile u32 * const pMM2S_DMACR0 = (volatile u32 *)(AXI_DMA_BASEADDR0 + MM2S_DMACR_OFFSET);
+static volatile u32 * const pMM2S_DMASR0 = (volatile u32 *)(AXI_DMA_BASEADDR0 + MM2S_DMASR_OFFSET);
+static volatile u32 * const pMM2S_SA0 = (volatile u32 *)(AXI_DMA_BASEADDR0 + MM2S_SA_OFFSET);
+static volatile u32 * const pMM2S_LENGTH0 = (volatile u32 *)(AXI_DMA_BASEADDR0 + MM2S_LENGTH_OFFSET);
+
+
+
+static volatile u32 * const pS2MM_DMACR0 = (volatile u32 *)(AXI_DMA_BASEADDR0 + S2MM_DMACR_OFFSET);
+static volatile u32 * const pS2MM_DMASR0 = (volatile u32 *)(AXI_DMA_BASEADDR0 + S2MM_DMASR_OFFSET);
+static volatile u32 * const pS2MM_DA0 = (volatile u32 *)(AXI_DMA_BASEADDR0 + S2MM_DA_OFFSET);
+static volatile u32 * const pS2MM_LENGTH0 = (volatile u32 *)(AXI_DMA_BASEADDR0 + S2MM_LENGTH_OFFSET);
+
+
+/* =========================================================
+ * FFT / DMA transfer size
+ * ========================================================= */
+
+/*
+ * 한 FFT1 입력
+ *
+ * 128 complex
+ * 1 complex = 32 bit
+ *
+ * 128 * 4 = 512 bytes
+ */
+#define FFT_LINE_WORDS        128U
+#define FFT_LINE_BYTES        (FFT_LINE_WORDS * sizeof(u32))
+
+
+/*
+ * CFAR 한 줄
+ *
+ * 128 x 32bit
+ * = 512 bytes
+ */
+#define CFAR_LINE_WORDS       128U
+#define CFAR_LINE_BYTES       (CFAR_LINE_WORDS * sizeof(u32))
+
+
+/*
+ * ANT0 = 128 lines
+ * ANT1 = 128 lines
+ */
+#define CFAR_FRAME_LINES      256U
+
+
+#define CFAR_FRAME_BYTES      \
+    (CFAR_FRAME_LINES * CFAR_LINE_BYTES)
+
+
+/* =========================================================
+ * CFAR result DDR
+ *
+ * 0x08000000 ~ 0x0801FFFF
+ *
+ * linker 영역과 겹치지 않는지 확인
+ * ========================================================= */
+
+#define CFAR_RESULT_BASE      0x08000000U
+#define CFAR_PREV_BASE        0x08020000U
+
+/*
+ * frame difference threshold
+ * 우선 3M에서 시작
+ */
+#define CFAR_DIFF_THRESHOLD   100U
+
+static u8 prev_cfar_valid = 0U;
+
+/* =========================================================
+ * CPU detection threshold
+ *
+ * CFAR에서 이미 0/non-zero 판정하지만
+ * 추가 power cut 용도
+ * ========================================================= */
+
+#define CPU_POWER_THRESHOLD   5000U
+
+
+/* =========================================================
+ * DMA interrupt flags
+ * ========================================================= */
+
+static volatile u8 mm2s_done  = 0U;
+static volatile u8 s2mm_done  = 0U;
+
+static volatile u8 mm2s_error = 0U;
+static volatile u8 s2mm_error = 0U;
+
+
+/* =========================================================
+ * MM2S state
+ * ========================================================= */
+
+typedef enum
+{
+    /*
+     * 새로운 UDP packet 투입 가능
+     */
+    MM2S_IDLE = 0,
+
+
+    /*
+     * 현재 packet ANT0 512B DMA 중
+     */
+    MM2S_ANT0,
+
+
+    /*
+     * 현재 packet ANT1 512B DMA 중
+     */
+    MM2S_ANT1,
+
+
+    /*
+     * 128 chirp 모두 transpose에 전달됨.
+     *
+     * FFT2 -> CFAR -> S2MM 처리 완료 대기
+     */
+    MM2S_WAIT_CFAR
+
+} Mm2sState;
+static u8 frame_seq_check_valid = 0U;
+static u32 last_frame_seq = 0U;
+
+static volatile u32 frame_seq_gap_count = 0U;
+
+static Mm2sState mm2s_state = MM2S_IDLE;
+
+
+/*
+ * 현재 MM2S가 사용 중인 UDP queue packet
+ */
+static RadarPacket *active_pkt = NULL;
+
+
+/*
+ * 현재 transpose에 전달한 chirp 수
+ *
+ * packet 하나 = chirp 하나
+ * packet 하나당 ANT0 / ANT1 두 번 MM2S
+ */
+static u32 pl_chirp_count = 0U;
+
+static u32 pl_frame_seq = 0U;
+static u8 pl_frame_synced = 0U;
+
+static volatile u32 frame_sync_error_count = 0U;
+static volatile u8 pipeline_sync_fault = 0U;
+
+static u8 first_frame_sync_printed = 0U;
+
+
+/* =========================================================
+ * CFAR S2MM state
+ * ========================================================= */
+
+/*
+ * DDR까지 DMA 완료된 CFAR line 수
+ */
+static volatile u32 cfar_dma_lines_done = 0U;
+
+
+/*
+ * CPU가 검사 완료한 CFAR line 수
+ */
+static u32 cfar_scan_line = 0U;
+
+
+/*
+ * 256 lines 모두 S2MM 완료
+ */
+static volatile u8 cfar_dma_frame_done = 0U;
+
+
+
+
+/* =========================================================
+ * Detection FIFO
+ * ========================================================= */
+
+#define DET_QUEUE_SIZE       256U
+
+typedef struct
+{
+    u8  valid;
+    u8  range_bin;
+    u8  doppler_bin;
+    u8  reserved;
+    u32 power;
+
+} BestTarget;
+
+static BestTarget best_target;
+
+typedef struct
+{
+    u8 antenna;
+
+    u8 range_bin;
+    u8 doppler_bin;
+
+    u8 reserved;
+
+    u32 power;
+
+} Detection;
+
+
+static Detection det_queue[DET_QUEUE_SIZE]; // 위 구조체 배열 
+
+
+static u32 det_wr = 0U;
+static u32 det_rd = 0U;
+static u32 det_overflow = 0U;
+
+
+/* =========================================================
+ * Function prototypes
+ * ========================================================= */
+
+static void print_ip(
+    char *msg,
+    ip_addr_t *ip);
+
+
+static void print_ip_settings(
+    ip_addr_t *ip,
+    ip_addr_t *mask,
+    ip_addr_t *gw);
+
+
+static void dma_reset_init(void);
+
+static int dma_irq_init(void);
+
+
+static void start_mm2s_128(
+    u32 *src);
+
+
+static void start_cfar_s2mm_frame(void);
+
+
+static void service_mm2s(void);
+
+static void service_s2mm(void);
+
+static void service_cfar_result(void);
+
+static void service_detection_print(void);
+
+typedef struct
+{
+    u8 range_bin[10];
+    u8 doppler_bin[10];
+    u32 power[10];
+    u8 count;
+} DetectPoint;
+
+static DetectPoint out_point;
+
+
+
+/* =========================================================
+ * IP print
+ * ========================================================= */
+
+static void print_ip(char *msg, ip_addr_t *ip)
+{
+    print(msg);
+    xil_printf("%d.%d.%d.%d\r\n", ip4_addr1(ip), ip4_addr2(ip), ip4_addr3(ip), ip4_addr4(ip));
+}
+
+
+static void print_ip_settings(ip_addr_t *ip, ip_addr_t *mask, ip_addr_t *gw)
+{
+    print_ip("Board IP: ", ip);
+    print_ip( "Netmask : ", mask);
+    print_ip("Gateway : ", gw);
+}
+
+
+/* 
+ * DMA MM2S ISR
+ *
+ * IRQ61,62
+ *
+ * ISR에서는:
+ * status 확인
+ * flag 설정
+ * IRQ clear
+ * 수행
+  */
+static volatile u32 mm2s_irq_count = 0U;
+static volatile u32 s2mm_irq_count = 0U;
+
+
+static void DMA_MM2S_ISR(void *Ref)
+{
+    u32 status;
+
+    (void)Ref;
+
+    status = *pMM2S_DMASR0;
+
+
+    /* DMA Error */
+    if (status & DMASR_ERR_IRQ_MASK)
+    {
+        mm2s_error = 1U;
+    }
+
+
+    /* IOC 완료 */
+    if (status & DMASR_IOC_IRQ_BIT)
+    {
+        mm2s_done = 1U;
+        mm2s_irq_count++;
+    }
+
+    /* interrupt status W1C */
+    *pMM2S_DMASR0 = status & DMASR_IRQ_MASK;
+}
+
+static void DMA_S2MM_ISR(void *Ref)
+{
+    u32 status;
+
+    (void)Ref;
+
+    status = *pS2MM_DMASR0;
+
+
+    /* DMA Error */
+    if (status & DMASR_ERR_IRQ_MASK)
+    {
+        s2mm_error = 1U;
+    }
+
+
+    /* IOC 완료 */
+    if (status & DMASR_IOC_IRQ_BIT)
+    {
+        s2mm_done = 1U;
+        s2mm_irq_count++;
+    }
+
+
+    /* interrupt status W1C */
+    *pS2MM_DMASR0 = status & DMASR_IRQ_MASK;
+}
+
+
+/* =========================================================
+ * DMA reset / run
+ * ========================================================= */
+
+static void dma_reset_init(void)
+{
+    /*
+     * ---------------------------------------------
+     * Reset
+     * ---------------------------------------------
+     */
+
+    *pS2MM_DMACR0 = DMACR_RESET_BIT;
+    *pMM2S_DMACR0 = DMACR_RESET_BIT;
+
+    while (
+        (*pS2MM_DMACR0 & DMACR_RESET_BIT) != 0U)
+    {
+    }
+
+    while (
+        (*pMM2S_DMACR0 & DMACR_RESET_BIT) != 0U)
+    {
+    }
+
+
+    /*
+     * ---------------------------------------------
+     * 이전 interrupt clear
+     * ---------------------------------------------
+     */
+
+    *pS2MM_DMASR0 = DMASR_IRQ_MASK;
+
+
+    *pMM2S_DMASR0 = DMASR_IRQ_MASK;
+
+
+    /*
+     * ---------------------------------------------
+     * DMA Run
+     *
+     * IOC IRQ enable
+     * ERR IRQ enable
+     * ---------------------------------------------
+     */
+
+    *pS2MM_DMACR0 = DMACR_RS_BIT | DMACR_IOC_IRQ_EN_BIT | DMACR_ERR_IRQ_EN_BIT;
+    *pMM2S_DMACR0 = DMACR_RS_BIT | DMACR_IOC_IRQ_EN_BIT | DMACR_ERR_IRQ_EN_BIT;
+}
+
+
+/* =========================================================
+ * DMA IRQ initialization
+ *
+ * 기존 Xilinx GIC master handler를 그대로 사용.
+ *
+ * Ethernet IRQ54를 건드리지 않고
+ *
+ * IRQ61
+ * IRQ62
+ *
+ * handler만 추가한다.
+ * ========================================================= */
+
+static int dma_irq_init(void)
+{
+    /*
+     * ---------------------------------------------
+     * Handler 등록
+     * ---------------------------------------------
+     */
+
+    XScuGic_RegisterHandler(GIC_CPU_BASEADDR, DMA_MM2S_INT_ID, (Xil_InterruptHandler)DMA_MM2S_ISR, NULL);
+    XScuGic_RegisterHandler(GIC_CPU_BASEADDR, DMA_S2MM_INT_ID, (Xil_InterruptHandler)DMA_S2MM_ISR, NULL);
+
+
+    /*
+     * ---------------------------------------------
+     * CPU0으로 route
+     * ---------------------------------------------
+     */
+
+    XScuGic_InterruptMapFromCpuByDistAddr(GIC_DIST_BASEADDR, 0U, DMA_MM2S_INT_ID);
+    XScuGic_InterruptMapFromCpuByDistAddr(GIC_DIST_BASEADDR, 0U, DMA_S2MM_INT_ID);
+
+
+    /*
+     * ---------------------------------------------
+     * Priority / Trigger
+     *
+     * Priority = 0xA0
+     *
+     * Trigger:
+     * 0x01 = level sensitive
+     * ---------------------------------------------
+     */
+
+    XScuGic_SetPriTrigTypeByDistAddr(GIC_DIST_BASEADDR, DMA_MM2S_INT_ID, 0xA0U, 0x01U);
+    XScuGic_SetPriTrigTypeByDistAddr(GIC_DIST_BASEADDR, DMA_S2MM_INT_ID, 0xA0U, 0x01U);
+
+
+    /*
+     * ---------------------------------------------
+     * IRQ enable
+     * ---------------------------------------------
+     */
+
+    XScuGic_EnableIntr(GIC_DIST_BASEADDR, DMA_MM2S_INT_ID);
+    XScuGic_EnableIntr(GIC_DIST_BASEADDR, DMA_S2MM_INT_ID);
+
+
+    xil_printf(
+        "DMA IRQ61/62 registered\r\n"
+    );
+
+
+    return XST_SUCCESS;
+}
+
+
+/* =========================================================
+ * MM2S 128 complex start
+ *
+ * 512 bytes
+ * ========================================================= */
+
+static void start_mm2s_128(u32 *src) // 실제 dma 구동하는 함수
+{
+    /*
+     * UDP callback에서 CPU가 DDR에 데이터를 썼기 때문에
+     * MM2S 전에 cache flush
+     */
+
+    Xil_DCacheFlushRange((UINTPTR)src, FFT_LINE_BYTES);
+
+    *pMM2S_SA0 = (u32)(UINTPTR)src;
+    *pMM2S_LENGTH0 = FFT_LINE_BYTES;
+}
+
+
+/* =========================================================
+ * First CFAR S2MM
+ *
+ * 새로운 2D frame이 시작될 때
+ * 첫 CFAR output line을 받을 준비
+ * ========================================================= */
+
+static void start_cfar_s2mm_frame(void)
+{
+    best_target.valid = 0U;
+    best_target.range_bin = 0U;
+    best_target.doppler_bin = 0U;
+    best_target.power = 0U;
+
+
+    cfar_dma_lines_done = 0U;
+    cfar_scan_line = 0U;
+    cfar_dma_frame_done = 0U;
+
+    memset(&out_point, 0, sizeof(out_point)); // 구조체 초기화 역할 
+    /*
+     * DMA가 앞으로 이 영역에 쓸 것이므로
+     * 기존 CPU cache 제거
+     */
+
+    Xil_DCacheInvalidateRange((UINTPTR)CFAR_RESULT_BASE, CFAR_FRAME_BYTES);
+
+
+    /*
+     * 첫 번째 CFAR line destination
+     */
+    *pS2MM_DA0 = CFAR_RESULT_BASE;
+
+    /*
+     * 128 x u32
+     *
+     * = 512 bytes
+     */
+    *pS2MM_LENGTH0 = CFAR_LINE_BYTES;
+}
+
+
+/* =========================================================
+ * MM2S service
+ *
+ * UDP queue
+ *
+ * packet
+ *   ↓
+ * ANT0 512B
+ *   ↓ IRQ61
+ * ANT1 512B
+ *   ↓ IRQ61
+ * release
+ *
+ * × 128 chirps
+ * ========================================================= */
+
+static void service_mm2s(void)
+{
+
+    FirstRadarFrame *first_frame = first_radar_pointer();
+    u32 *first_img = first_frame->iq; //포인터를 반환하니 받아줄것 
+    
+    
+    if (mm2s_error)
+    {
+    mm2s_error = 0U;
+    xil_printf("MM2S ERROR\r\n");
+    return;
+    }
+
+
+    /* 
+     * Frame sync fault
+     * SEQ / chirp 순서가 한번 깨졌으면
+     * 더 이상 잘못된 데이터를 PL에 넣지 않는다.
+     */
+    if (pipeline_sync_fault)
+    {
+        return;
+    }
+
+
+    /*
+     * IRQ61 completion 처리
+     */
+
+    if (mm2s_done)
+    {
+        mm2s_done = 0U;
+        
+        // 여기서 isr이 켜진 뒤니까 데이터가 실제로 왔다는 의미다.
+        
+
+
+        /*
+         * ANT0 DMA 완료
+         */
+
+        if (mm2s_state == MM2S_ANT0)
+        {
+            
+            start_mm2s_128(&active_pkt->iq[128]); //실제 dma구동 
+
+            mm2s_state = MM2S_ANT1;
+
+            return;
+        }
+
+        /*
+         * ANT1 DMA 완료
+         */
+
+        if (mm2s_state == MM2S_ANT1)
+        {
+            /*
+             * 현재 packet의 ANT0 + ANT1 모두
+             * PL로 전달 완료
+             * 이제 queue slot 반환 가능
+             */
+
+            radar_packet_release();
+
+            active_pkt = NULL;
+            /*
+             * chirp 하나 완료
+             */
+            pl_chirp_count++;
+
+
+            /*
+             * 128 chirp 모두 전달됨
+             */
+            if (pl_chirp_count >= 128U)
+            {
+                /*
+                 * transpose가 full.
+                 * 이제 FFT2 / CFAR / S2MM 처리 중.
+                 * 새로운 MM2S packet은 보내지 않는다.
+                 */
+
+                mm2s_state = MM2S_WAIT_CFAR;
+            }
+            else
+            {
+                /*
+                 * 다음 UDP packet 사용 가능
+                 */
+
+                mm2s_state = MM2S_IDLE;
+            }
+
+
+            return;
+        }
+    }
+    
+
+    /*
+     * 새로운 packet 시작 가능한 상태인지 확인
+     */
+
+    if (mm2s_state != MM2S_IDLE)
+    {
+        return;
+    }
+
+    /*
+     * Radar TCP Mode4 확인 전 (연결도 안됬는데 쓰레기값 주는거 방지)
+     */
+    if (!radar_mode4_ready())
+    {
+        return;
+    }
+
+    /*
+     * UDP FIFO empty
+     */
+    if (!radar_packet_available())
+    {
+        return;
+    }
+
+    /*
+     * 가장 오래된 UDP packet 가져오기
+     */
+    active_pkt = radar_packet_get();
+
+if (active_pkt == NULL)
+{
+    return;
+}
+
+
+/* 
+ * 새로운 PL frame 시작
+ * 반드시 chirp 0부터 시작한다.
+ */
+if (pl_chirp_count == 0U)
+{
+    /*
+     * Queue 앞부분에 이전 frame의
+     * chirp 37, 38 ... 같은 데이터가 남아 있으면 버린다.
+     */
+    if (active_pkt->chirp != 0U)
+    {
+        radar_packet_release();
+        active_pkt = NULL;
+
+        return;
+    }
+/*
+ * Radar frame SEQ 연속성 확인
+ *
+ * 출력 여부와 관계없이
+ * 실제 PL에 들어오는 frame 자체가
+ * 연속인지 확인한다.
+ */
+if (frame_seq_check_valid != 0U)
+{
+    u32 expected_seq = last_frame_seq + 1U;
+
+    if (active_pkt->seq != expected_seq)
+    {
+        frame_seq_gap_count++;
+
+        xil_printf(
+            "FRAME SEQ GAP "
+            "prev=%u curr=%u exp=%u "
+            "gap_cnt=%u udp_ovf=%u\r\n",
+            (unsigned)last_frame_seq,
+            (unsigned)active_pkt->seq,
+            (unsigned)expected_seq,
+            (unsigned)frame_seq_gap_count,
+            (unsigned)radar_get_overflow_count()
+        );
+    }
+}
+
+last_frame_seq = active_pkt->seq;
+
+frame_seq_check_valid = 1U;
+
+    /*
+     * chirp 0을 찾았으므로
+     * 이 SEQ가 현재 PL frame이다.
+     */
+    pl_frame_seq = active_pkt->seq;
+    pl_frame_synced = 1U;
+
+
+    /*
+     * 첫 동기화만 UART 출력
+     */
+    if (first_frame_sync_printed == 0U)
+    {
+        first_frame_sync_printed = 1U;
+        xil_printf("PL frame sync: SEQ=%u chirp=0\r\n", (unsigned)pl_frame_seq);
+    }
+
+    /*
+     * CFAR S2MM을 먼저 arm
+     */
+    start_cfar_s2mm_frame();
+}
+
+
+/* 
+ * frame 중간
+ * SEQ가 같아야 하고
+ * chirp가 정확히 0,1,2,...127 순서여야 한다.
+ */
+else
+{
+    if ((pl_frame_synced == 0U) || (active_pkt->seq != pl_frame_seq) || (active_pkt->chirp != (u8)pl_chirp_count))
+    {
+        frame_sync_error_count++;
+
+        pipeline_sync_fault = 1U;
+
+        xil_printf(
+    "FRAME SYNC ERROR "
+    "seq=%u exp_seq=%u "
+    "chirp=%u exp_chirp=%u "
+    "udp_ovf=%u det_ovf=%u\r\n",
+    (unsigned)active_pkt->seq,
+    (unsigned)pl_frame_seq,
+    (unsigned)active_pkt->chirp,
+    (unsigned)pl_chirp_count,
+    (unsigned)radar_get_overflow_count(),
+    (unsigned)det_overflow
+);
+
+        return;
+    }
+}
+
+u32 base = (u32)active_pkt->chirp * 256U;
+
+for (u32 i = 0U; i < 256U; i++)
+{
+    u32 cur = active_pkt->iq[i];
+    u32 bg  = first_img[base + i];
+
+    s16 cur_lo = (s16)(cur & 0xFFFFU);
+    s16 cur_hi = (s16)((cur >> 16) & 0xFFFFU);
+
+    s16 bg_lo = (s16)(bg & 0xFFFFU);
+    s16 bg_hi = (s16)((bg >> 16) & 0xFFFFU);
+
+    s16 diff_lo = (s16)((s32)cur_lo - (s32)bg_lo);
+
+    s16 diff_hi = (s16)((s32)cur_hi - (s32)bg_hi);
+
+    active_pkt->iq[i] = ((u32)(u16)diff_hi << 16) | (u32)(u16)diff_lo;
+}
+
+start_mm2s_128(&active_pkt->iq[0]); //실제 dma 구동 
+mm2s_state = MM2S_ANT0; // 안테나0 다 보냈다는 의미 
+
+}
+
+
+static void service_s2mm(void)
+{
+    u32 next_addr;
+
+    if (s2mm_error)
+    {
+        s2mm_error = 0U;
+        xil_printf("S2MM ERROR\r\n");
+
+        return;
+    }
+
+    /*
+     * IRQ62 없음
+     */
+    if (!s2mm_done)
+    {
+        return;
+    }
+
+
+    /*
+     * IRQ62 flag consume
+     */
+    s2mm_done = 0U;
+
+
+    /*
+     * CFAR line 하나 DDR 저장 완료
+     */
+    cfar_dma_lines_done++;
+
+
+    /*
+     * =====================================================
+     * 아직 256 line 미완료
+     * =====================================================
+     */
+
+    if (cfar_dma_lines_done < CFAR_FRAME_LINES)
+    {
+        /*
+         * 다음 DDR line
+         */
+
+        next_addr = CFAR_RESULT_BASE + cfar_dma_lines_done * CFAR_LINE_BYTES;
+
+
+        /*
+         * 다음 S2MM을 바로 준비
+         */
+
+        *pS2MM_DA0 = next_addr;
+        *pS2MM_LENGTH0 = CFAR_LINE_BYTES;
+    }
+    else
+    {
+        /*
+         * ANT0 128 lines
+         * ANT1 128 lines
+         *
+         * 전부 완료
+         */
+
+        cfar_dma_frame_done = 1U;
+    }
+}
+
+
+/* =========================================================
+ * Detection FIFO push
+ * ========================================================= */
+
+
+static int doppler_relative_bin(u32 bin)
+{
+    int d;
+
+    d = (int)bin - 125;
+
+    if (d > 64)
+    {
+        d -= 128;
+    }
+
+    if (d < -64)
+    {
+        d += 128;
+    }
+
+    return d;
+}
+/* =========================================================
+ * CFAR result service
+ *
+ * main loop 한 번당 128 point 한 line만 검사
+ * ========================================================= */
+
+static void service_cfar_result(void)
+{
+    u32 *line;
+    u32 *prev_line;
+
+    u32 line_index;
+
+    u32 antenna;
+    u32 range_bin;
+    u32 doppler_bin;
+
+    u32 value;
+    u32 prev_value;
+    u32 diff;
+    
+    
+    /*
+     * DMA가 완료한 새로운 CFAR line이 없음
+     */
+    if (cfar_scan_line >= cfar_dma_lines_done)
+    {
+        return;
+    }
+
+
+    /*
+     * 현재 검사할 line 번호
+     */
+    line_index = cfar_scan_line;
+
+
+    /*
+     현재 CFAR frame line
+     */
+    line = (u32 *)(UINTPTR)(CFAR_RESULT_BASE + line_index * CFAR_LINE_BYTES);
+
+    /*
+     이전 CFAR frame의 같은 line
+     */
+    prev_line = (u32 *)(UINTPTR)(CFAR_PREV_BASE + line_index * CFAR_LINE_BYTES);
+
+    /*
+     * 현재 frame은 S2MM DMA가 DDR에 쓴 데이터이므로
+     * CPU가 읽기 전에 invalidate
+     */
+    Xil_DCacheInvalidateRange((UINTPTR)line, CFAR_LINE_BYTES);
+
+
+    /*
+     * CFAR output ordering
+     *
+     * line 0 ~ 127
+     * = ANT0
+     *
+     * line 128 ~ 255
+     * = ANT1
+     */
+    if (line_index < 128U)
+    {
+        antenna = 0U;
+        range_bin = line_index;
+    }
+    else
+    {
+        antenna = 1U;
+        range_bin = line_index - 128U;
+    }
+
+
+    /*
+     * Doppler 128 bins 검사
+     */
+    for (doppler_bin = 0U; doppler_bin < 128U; doppler_bin++)
+    {
+        /*
+         * 현재 frame 값
+         */
+        value = line[doppler_bin];
+
+
+        /*
+         * 첫 번째 frame
+         * 비교할 previous frame이 아직 없으므로
+         * 현재 값만 previous buffer에 저장한다.
+         */
+        //if (prev_cfar_valid == 0U)
+        //{
+        //    prev_line[doppler_bin] = value;
+
+        //    continue;
+        //}
+
+
+        /*
+         * 이전 frame 같은 cell 값 + 차분 
+         */
+        prev_value = prev_line[doppler_bin];
+        
+        //if (value > prev_value)
+        //{
+         //   diff = value - prev_value;
+        //}
+        //else
+        //{
+        //    diff = 0U;
+        //}
+
+        /*
+         * 다음 frame 비교를 위해
+         * 현재 값을 previous buffer에 저장
+         */
+        prev_line[doppler_bin] = value;
+
+        if (value <= CPU_POWER_THRESHOLD)
+        {
+            continue;
+        }
+
+        /*
+         * 현재 calibration은 ANT0만 사용 + 추후에 각도 fft 까지 할거면 그냥 이 함수 전체 수정해서 2 - fft로 바꿀것 (그냥 덧뺄셈 구현으로 하면 더 빠를듯)
+         */
+        if (antenna != 0U)
+        {
+            continue;
+        }
+
+
+        /*
+         * Doppler DC는 여기서 제거하지 않는다.
+         *
+         * frame difference 자체가
+         * 정지 clutter를 얼마나 없애는지 확인한다.
+         */
+
+         // 기존 방식은 버린다. 새로운 방식은 peak를 하나 잡으면 그거 중심으로 좌우 2행 2열은 버린다로 한다.
+         // 만약 for 문을 돌리다가 현재 값에서 diff가 특정 값 이상으로 나오는걸 발견하면 그 행과 번호를 keep 
+         // for문 최초에 플레그를 1이면 동작하는 함수를 설정 3행을 건너뛰고 3열을 건너뛰게 하면 될것으로 보인다.
+         // 프레임당 검출되는 점은 3개로 생각할것 최소화를 위해(거리,속도)(거리,속도)(거리,속도) 이렇게만 유아트로 띄운다.
+
+         // 여기까지 온 놈들은 최초 라인만 아니면 일단 크기를 넘은 diff랑 이전과 현재의 값을 수정한 상태
+
+        /*
+         * 전체 frame에서
+         * frame difference가 가장 큰 cell 하나 선택
+         */
+        if ((best_target.valid == 0U) || (value > best_target.power))
+        {
+            best_target.valid = 1U;
+            best_target.range_bin = (u8)range_bin;
+            best_target.doppler_bin = (u8)doppler_bin;
+
+            /*
+             * 이제 power에는 raw CFAR power가 아니라
+             * frame difference를 저장
+             */
+            best_target.power = value;
+
+        }
+        
+        int inside_existing_peak = 0;
+
+        for (int i = 0; i < out_point.count; i++)
+        {
+            int dr = (int)range_bin - (int)out_point.range_bin[i];
+            int dd = (int)doppler_bin - (int)out_point.doppler_bin[i];
+
+            if (dr < 0)
+            {
+                dr = -dr;
+            }
+
+            if (dd < 0)
+            {
+                dd = -dd;
+            }
+
+            if ((dr <= NMS_RADIUS) && (dd <= NMS_RADIUS))
+            {
+                inside_existing_peak = 1;
+
+                // 같은 main lobe 안에서는
+                // 더 센 놈으로 대표 peak 교체 
+                if (value > out_point.power[i])
+                {
+                    out_point.range_bin[i] = (u8)range_bin;
+                    out_point.doppler_bin[i] = (u8)doppler_bin;
+                    out_point.power[i] = value;
+                }
+
+                break;
+            }
+        }
+        if (!inside_existing_peak) // main로브 안에 위치하지 않는다면
+        {
+            if (out_point.count < 10U) // 프레임당 5개 까지만 넣기
+            {
+                u32 i = out_point.count;
+
+                out_point.range_bin[i] = (u8)range_bin;
+                out_point.doppler_bin[i] = (u8)doppler_bin;
+                out_point.power[i] = value;
+
+                out_point.count++;
+
+                // 만약 추후에 새로운 피크를 찾았는데 저 3값중에서 더 작은게 있다면 갈아치우기
+                
+            }
+            else
+            {
+                u32 weakest = 0U;
+                for (u32 j = 1U; j < out_point.count; j++)
+                {
+                    if (out_point.power[j] < out_point.power[weakest])
+                    {
+                    weakest = j;
+                    }
+                }
+                if (value > out_point.power[weakest])
+                {
+                    out_point.range_bin[weakest] = (u8)range_bin;
+                    out_point.doppler_bin[weakest] = (u8)doppler_bin;
+                    out_point.power[weakest] = value;
+                }
+            }
+        }
+    }
+
+
+    /*
+     * 현재 line 검사 완료
+     */
+    cfar_scan_line++;
+
+
+    /*
+     전체 frame 처리 완료
+     DMA 256 lines 완료
+     CPU 256 lines 검사 완료
+     즉 모든 이미지 라인을 검사 완료했다면
+     */
+    if (cfar_dma_frame_done && (cfar_scan_line >= CFAR_FRAME_LINES))
+    {
+        /*
+         * 첫 번째 frame은
+         * previous baseline 생성만 했으므로
+         * 출력하지 않는다.
+         */
+        if (prev_cfar_valid == 0U)
+        {
+            prev_cfar_valid = 1U;
+        }
+        else
+        {
+            /*
+             * frame difference strongest 하나 출력
+             */
+            if (best_target.valid)
+            {
+                if (out_point.count == 1U)
+            {
+                xil_printf("(%u,%d)\r\n",
+                    (unsigned)out_point.range_bin[0],
+                    doppler_relative_bin(out_point.doppler_bin[0])
+                );
+            }
+            else if (out_point.count == 2U)
+            {
+                xil_printf("(%u,%d)(%u,%d)\r\n",
+                    (unsigned)out_point.range_bin[0],
+                    doppler_relative_bin(out_point.doppler_bin[0]),
+
+                    (unsigned)out_point.range_bin[1],
+                    doppler_relative_bin(out_point.doppler_bin[1])
+                );
+            }
+            else if (out_point.count == 3U)
+            {
+                xil_printf("(%u,%d)(%u,%d)(%u,%d)\r\n",
+                    (unsigned)out_point.range_bin[0],
+                    doppler_relative_bin(out_point.doppler_bin[0]),
+
+                    (unsigned)out_point.range_bin[1],
+                    doppler_relative_bin(out_point.doppler_bin[1]),
+
+                    (unsigned)out_point.range_bin[2],
+                    doppler_relative_bin(out_point.doppler_bin[2])
+                );
+            }
+            else if (out_point.count == 4U)
+            {
+                xil_printf("(%u,%d)(%u,%d)(%u,%d)(%u,%d)\r\n",
+                    (unsigned)out_point.range_bin[0],
+                    doppler_relative_bin(out_point.doppler_bin[0]),
+
+                    (unsigned)out_point.range_bin[1],
+                    doppler_relative_bin(out_point.doppler_bin[1]),
+
+                    (unsigned)out_point.range_bin[2],
+                    doppler_relative_bin(out_point.doppler_bin[2]),
+
+                    (unsigned)out_point.range_bin[2],
+                    doppler_relative_bin(out_point.doppler_bin[3])
+                );
+            }
+            else if (out_point.count >= 5U)
+            {
+                xil_printf("(%u,%d)(%u,%d)(%u,%d)(%u,%d)(%u,%d)\r\n",
+                    (unsigned)out_point.range_bin[0],
+                    doppler_relative_bin(out_point.doppler_bin[0]),
+
+                    (unsigned)out_point.range_bin[1],
+                    doppler_relative_bin(out_point.doppler_bin[1]),
+
+                    (unsigned)out_point.range_bin[2],
+                    doppler_relative_bin(out_point.doppler_bin[2]),
+                    
+                    (unsigned)out_point.range_bin[3],
+                    doppler_relative_bin(out_point.doppler_bin[3]),
+                    
+                    (unsigned)out_point.range_bin[4],
+                    doppler_relative_bin(out_point.doppler_bin[4])
+                );
+            }
+            }
+        }
+
+
+        /*
+         * 현재 frame 완료
+         */
+        
+        cfar_dma_frame_done = 0U;
+        pl_chirp_count = 0U;
+        pl_frame_synced = 0U;
+        mm2s_state = MM2S_IDLE;
+    }
+}
+
+/* =========================================================
+ * MAIN
+ * ========================================================= */
+
+int main(void)
+{
+    struct netif *netif;
+
+
+    ip_addr_t ipaddr;
+    ip_addr_t netmask;
+    ip_addr_t gw;
+
+
+    unsigned char mac_ethernet_address[] ={0x00, 0x0A, 0x35, 0x00, 0x01, 0x02};
+    netif = &server_netif;
+
+
+    /* =====================================================
+     * 1. Platform
+     * =====================================================
+     */
+
+    init_platform();
+
+
+    xil_printf(
+        "\r\n\r\n"
+        "========================================\r\n"
+        " RFbeam Radar Receiver\r\n"
+        " Zynq 2D FFT + CFAR\r\n"
+        "========================================\r\n"
+    );
+
+
+    /* =====================================================
+     * 2. lwIP
+     * =====================================================
+     */
+
+    lwip_init();
+
+
+    /* =====================================================
+     * 3. Static network configuration
+     *
+     * Zynq
+     * 192.168.0.20
+     *
+     * Radar
+     * 192.168.0.30
+     * =====================================================
+     */
+
+    if (!inet_aton(DEFAULT_IP_ADDRESS, &ipaddr))
+    {
+        xil_printf("Invalid board IP\r\n");
+
+        return -1;
+    }
+
+
+    if (!inet_aton(DEFAULT_IP_MASK, &netmask))
+    {
+        xil_printf("Invalid netmask\r\n");
+
+        return -1;
+    }
+
+
+    if (!inet_aton(DEFAULT_GW_ADDRESS, &gw))
+    {
+        xil_printf("Invalid gateway\r\n");
+
+        return -1;
+    }
+
+
+    /* =====================================================
+     * 4. GEM / lwIP network interface
+     * =====================================================
+     */
+
+    if (!xemac_add(netif, &ipaddr, &netmask, &gw, mac_ethernet_address, RADAR_EMAC_BASEADDR))
+    {
+        xil_printf("Error adding N/W interface\r\n");
+
+        return -1;
+    }
+
+    force_gem0_100m_clock();
+
+
+    netif_set_default(netif);
+
+
+    /* =====================================================
+     * 5. DMA HW initialize
+     * =====================================================
+     */
+
+    dma_reset_init();
+
+
+    /* =====================================================
+     * 6. DMA IRQ61 / IRQ62 등록
+     *
+     * Ethernet IRQ54 handler는 그대로 유지
+     * =====================================================
+     */
+
+    if (dma_irq_init() != XST_SUCCESS)
+    {
+        xil_printf("DMA IRQ init failed\r\n");
+
+        return -1;
+    }
+
+
+    /* =====================================================
+     * 7. ARM interrupt enable
+     *
+     * Xilinx lwIP/platform 방식 그대로 사용
+     * =====================================================
+     */
+
+#ifndef SDT
+
+    platform_enable_interrupts();
+
+#endif
+
+
+    /* =====================================================
+     * 8. Network interface up
+     * =====================================================
+     */
+
+    netif_set_up(netif);
+    print_ip_settings(&(netif->ip_addr),&(netif->netmask),&(netif->gw));
+    xil_printf("\r\n");
+
+
+    /* =====================================================
+     * 9. UDP receiver 먼저 OPEN
+     *
+     * Zynq :40001
+     * =====================================================
+     */
+
+    print_app_header();
+    radar_udp_start();
+
+
+    /* =====================================================
+     * 10. Radar TCP connect
+     *
+     * Radar
+     *
+     * 192.168.0.30:23
+     *
+     * connected callback:
+     *
+     * "03WI 4\r\n"
+     *
+     * 송신
+     * =====================================================
+     */
+
+    if (radar_tcp_start() != ERR_OK)
+    {
+        xil_printf( "Radar TCP start failed\r\n");
+        return -1;
+    }
+
+    xil_printf("Waiting for Radar Mode 4...\r\n");
+
+
+    /* =====================================================
+     * MAIN LOOP
+     * =====================================================
+     */
+
+    while (1)
+    {
+        if (TcpFastTmrFlag)
+        {
+            tcp_fasttmr();
+            TcpFastTmrFlag = 0;
+        }
+        
+        if (TcpSlowTmrFlag)
+        {
+            tcp_slowtmr();
+            TcpSlowTmrFlag = 0;
+        }
+
+
+        /*
+         * =================================================
+         * 3. Ethernet
+         *
+         * 가장 자주 실행해야 함.
+         *
+         * TCP:
+         *
+         * tcp_connect
+         * ACK
+         * "03RI 4" response
+         *
+         * UDP:
+         *
+         * Radar packet
+         * -> radar_udp_recv()
+         * -> DDR FIFO
+         * =================================================
+         */
+
+        xemacif_input(netif);
+
+
+        service_s2mm();
+        service_mm2s();
+        service_cfar_result();
+    }
+
+
+    /*
+     * 전원 OFF 종료 방식이므로
+     * 실제로 도달하지 않음.
+     */
+
+    cleanup_platform();
+
+
+    return 0;
+}
