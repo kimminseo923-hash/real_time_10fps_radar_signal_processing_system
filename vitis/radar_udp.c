@@ -186,10 +186,18 @@ static void radar_udp_recv(void *arg, struct udp_pcb *tpcb, struct pbuf *p, cons
      */
 
     if(!check_num){// 만약 순서가 뒤섞였다면 fifo 버퍼에 처프 넘버와 함께 저장할것
+        if (fifo_count < 128U)
+    {
         error_buf[fifo_count].count = header[2];
-        if (pbuf_copy_partial(p, (&error_buf[fifo_count])->array[0], 1024U, RADAR_HEADER_BYTES) != 1024U)
-        fifo_count ++;
-        return;
+
+        if (pbuf_copy_partial(p, error_buf[fifo_count].array, 1024U, RADAR_HEADER_BYTES) == 1024U)
+        {
+            fifo_count++;
+        }
+    }
+
+    pbuf_free(p);
+    return;
     } 
 
     if (!flag_first_frame)
@@ -221,7 +229,7 @@ static void radar_udp_recv(void *arg, struct udp_pcb *tpcb, struct pbuf *p, cons
 
     u32 base = (u32)line_first * 256U;
 
-    if (pbuf_copy_partial(p, &pointer_first_image->iq[base], 1024U, RADAR_HEADER_BYTES) != 1024U)
+    if (pbuf_copy_partial(p, &pointer_first_image->iq[base], 1024U, RADAR_HEADER_BYTES) != 1024U) // 내부 패킷중에 로스가 있다면 
     {
         line_first = 0U;
 
@@ -237,9 +245,9 @@ static void radar_udp_recv(void *arg, struct udp_pcb *tpcb, struct pbuf *p, cons
 
     line_first++;
 
-    if (line_first >= 128U)
+    if (line_first >= 128U) // 256 x 128 개씩 2개 안테나의 초기값을 전부 저장 
     {
-        pointer_first_image->seq = first_frame_seq;
+        pointer_first_image -> seq = first_frame_seq;
         flag_first_frame = 1U;
     }
 
@@ -254,14 +262,14 @@ static void radar_udp_recv(void *arg, struct udp_pcb *tpcb, struct pbuf *p, cons
         return;
     }
     
-    for (i = 0U;i < RADAR_IQ_WORDS; i++)
-    {
-        u32 w = dst->iq[i];
+    //for (i = 0U;i < RADAR_IQ_WORDS; i++)
+    //{
+    //    u32 w = dst->iq[i];
 
-        dst->iq[i] = (w << 16) | (w >> 16); // 실수 허수 위치 바꾸기
-    }
+    //    dst->iq[i] = (w << 16) | (w >> 16); // 실수 허수 위치 바꾸기
+    //}
 
-    radar_rx_count++;
+    radar_rx_count++; // 일단은 쓸일 없지만 나중에 디버깅용으로 유지
     radar_wr = next;
 
     pbuf_free(p);
@@ -310,7 +318,7 @@ void radar_udp_start(void)
 
 int radar_packet_available(void)
 {
-    return (radar_rd != radar_wr);
+    return (radar_rd != radar_wr); // 둘이 가리키는게 다르다는건 아직 읽을게 남았다
 }
 
 // 얘가 지금 던져야할 처프들 담고있는 버퍼역할임
@@ -334,7 +342,7 @@ void radar_packet_release(void)
     /*
      * 현재 packet을 모두 처리한 후 호출
      */
-    if (radar_rd != radar_wr)
+    if (radar_rd != radar_wr) // 읽는 번호와 쓰는 번호가 같지 않다면
     {
         radar_rd = (radar_rd + 1U) % UDP_QUEUE_SIZE; // 읽어야 할 주소를 한칸 뒤로
     }
@@ -354,7 +362,7 @@ int check_chirp(){
     if(dst->chirp != chirp_count){
     chirp_count = (dst->chirp + 1) % 128; // 호출마다 실행
     lose_arm_rate_chirp_count++;
-    xil_printf( "%d\r\n", lose_arm_rate_chirp_count);
+    xil_printf( "error %d\r\n", lose_arm_rate_chirp_count);
 
 
     return 0;    
