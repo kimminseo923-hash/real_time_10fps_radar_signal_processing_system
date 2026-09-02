@@ -259,7 +259,7 @@ static u8 prev_cfar_valid = 0U;
  * 추가 power cut 용도
  * ========================================================= */
 
-#define CPU_POWER_THRESHOLD   5000U
+#define CPU_POWER_THRESHOLD   50000U
 
 
 /* =========================================================
@@ -404,42 +404,30 @@ static u32 det_overflow = 0U;
  * Function prototypes
  * ========================================================= */
 
-static void print_ip(
-    char *msg,
-    ip_addr_t *ip);
-
-
-static void print_ip_settings(
-    ip_addr_t *ip,
-    ip_addr_t *mask,
-    ip_addr_t *gw);
+static void print_ip(char *msg, ip_addr_t *ip);
+static void print_ip_settings(ip_addr_t *ip, ip_addr_t *mask, ip_addr_t *gw);
 
 
 static void dma_reset_init(void);
-
 static int dma_irq_init(void);
 
 
-static void start_mm2s_128(
-    u32 *src);
+static void start_mm2s_128(u32 *src);
 
 
 static void start_cfar_s2mm_frame(void);
 
-
 static void service_mm2s(void);
-
 static void service_s2mm(void);
-
 static void service_cfar_result(void);
 
 static void service_detection_print(void);
 
 typedef struct
 {
-    u8 range_bin[10];
-    u8 doppler_bin[10];
-    u32 power[10];
+    u8 range_bin[20];
+    u8 doppler_bin[20];
+    u32 power[20];
     u8 count;
 } DetectPoint;
 
@@ -489,13 +477,11 @@ static void DMA_MM2S_ISR(void *Ref)
 
     status = *pMM2S_DMASR0;
 
-
     /* DMA Error */
     if (status & DMASR_ERR_IRQ_MASK)
     {
         mm2s_error = 1U;
     }
-
 
     /* IOC 완료 */
     if (status & DMASR_IOC_IRQ_BIT)
@@ -516,13 +502,11 @@ static void DMA_S2MM_ISR(void *Ref)
 
     status = *pS2MM_DMASR0;
 
-
     /* DMA Error */
     if (status & DMASR_ERR_IRQ_MASK)
     {
         s2mm_error = 1U;
     }
-
 
     /* IOC 완료 */
     if (status & DMASR_IOC_IRQ_BIT)
@@ -530,7 +514,6 @@ static void DMA_S2MM_ISR(void *Ref)
         s2mm_done = 1U;
         s2mm_irq_count++;
     }
-
 
     /* interrupt status W1C */
     *pS2MM_DMASR0 = status & DMASR_IRQ_MASK;
@@ -552,13 +535,11 @@ static void dma_reset_init(void)
     *pS2MM_DMACR0 = DMACR_RESET_BIT;
     *pMM2S_DMACR0 = DMACR_RESET_BIT;
 
-    while (
-        (*pS2MM_DMACR0 & DMACR_RESET_BIT) != 0U)
+    while ((*pS2MM_DMACR0 & DMACR_RESET_BIT) != 0U)
     {
     }
 
-    while (
-        (*pMM2S_DMACR0 & DMACR_RESET_BIT) != 0U)
+    while ((*pMM2S_DMACR0 & DMACR_RESET_BIT) != 0U)
     {
     }
 
@@ -671,10 +652,11 @@ static void start_mm2s_128(u32 *src) // 실제 dma 구동하는 함수
      * MM2S 전에 cache flush
      */
 
-    Xil_DCacheFlushRange((UINTPTR)src, FFT_LINE_BYTES);
+    Xil_DCacheFlushRange((UINTPTR)src, FFT_LINE_BYTES); 
 
     *pMM2S_SA0 = (u32)(UINTPTR)src;
     *pMM2S_LENGTH0 = FFT_LINE_BYTES;
+
 }
 
 
@@ -800,7 +782,7 @@ static void service_mm2s(void)
              * 이제 queue slot 반환 가능
              */
 
-            radar_packet_release();
+            radar_packet_release(); //줄 하나 다 읽었다 = 다 썼다
 
             active_pkt = NULL;
             /*
@@ -809,25 +791,18 @@ static void service_mm2s(void)
             pl_chirp_count++;
 
 
-            /*
-             * 128 chirp 모두 전달됨
-             */
             if (pl_chirp_count >= 128U)
             {
                 /*
-                 * transpose가 full.
-                 * 이제 FFT2 / CFAR / S2MM 처리 중.
-                 * 새로운 MM2S packet은 보내지 않는다.
+                 * 새로운 MM2S packet은 frame 하나가 끝날때까지 보내지 않는다.
                  */
-
                 mm2s_state = MM2S_WAIT_CFAR;
             }
             else
             {
                 /*
-                 * 다음 UDP packet 사용 가능
+                 * 다음 UDP packet 기다리기
                  */
-
                 mm2s_state = MM2S_IDLE;
             }
 
@@ -838,7 +813,7 @@ static void service_mm2s(void)
     
 
     /*
-     * 새로운 packet 시작 가능한 상태인지 확인
+     * 새로운 packet 시작 가능한 상태인지 확인 - 바로 빠져나오기 
      */
 
     if (mm2s_state != MM2S_IDLE)
@@ -857,7 +832,7 @@ static void service_mm2s(void)
     /*
      * UDP FIFO empty
      */
-    if (!radar_packet_available())
+    if (!radar_packet_available()) // 더 읽을 라인이 있다면 !1 = 0  
     {
         return;
     }
@@ -867,137 +842,124 @@ static void service_mm2s(void)
      */
     active_pkt = radar_packet_get();
 
-if (active_pkt == NULL)
-{
-    return;
-}
-
-
-/* 
- * 새로운 PL frame 시작
- * 반드시 chirp 0부터 시작한다.
- */
-if (pl_chirp_count == 0U)
-{
-    /*
-     * Queue 앞부분에 이전 frame의
-     * chirp 37, 38 ... 같은 데이터가 남아 있으면 버린다.
-     */
-    if (active_pkt->chirp != 0U)
+    if (active_pkt == NULL)
     {
-        radar_packet_release();
-        active_pkt = NULL;
-
         return;
     }
-/*
- * Radar frame SEQ 연속성 확인
- *
- * 출력 여부와 관계없이
- * 실제 PL에 들어오는 frame 자체가
- * 연속인지 확인한다.
- */
-if (frame_seq_check_valid != 0U)
-{
-    u32 expected_seq = last_frame_seq + 1U;
 
-    if (active_pkt->seq != expected_seq)
+
+    /* 
+     * 새로운 PL frame 시작
+     * 반드시 chirp 0부터 시작한다.
+     */
+    if (pl_chirp_count == 0U)
     {
-        frame_seq_gap_count++;
+        /*
+         * Queue 앞부분에 이전 frame의
+         * chirp 37, 38 ... 같은 데이터가 남아 있으면 버린다.
+         */
+        if (active_pkt->chirp != 0U)
+        {
+            radar_packet_release();
+            active_pkt = NULL;
 
-        xil_printf(
-            "FRAME SEQ GAP "
-            "prev=%u curr=%u exp=%u "
-            "gap_cnt=%u udp_ovf=%u\r\n",
-            (unsigned)last_frame_seq,
+            return;
+        }
+    /*
+     * Radar frame SEQ 연속성 확인
+     *
+     * 출력 여부와 관계없이
+     * 실제 PL에 들어오는 frame 자체가
+     * 연속인지 확인한다.
+     */
+        if (frame_seq_check_valid != 0U)
+        {
+            u32 expected_seq = last_frame_seq + 1U;
+
+            if (active_pkt->seq != expected_seq)
+            {
+                frame_seq_gap_count++;
+
+                xil_printf("FRAME SEQ GAP " "prev=%u curr=%u exp=%u " "gap_cnt=%u udp_ovf=%u\r\n", (unsigned)last_frame_seq, (unsigned)active_pkt->seq,
+                (unsigned)expected_seq,
+                (unsigned)frame_seq_gap_count,
+                (unsigned)radar_get_overflow_count()
+                );
+            }
+        }
+        last_frame_seq = active_pkt->seq;
+        frame_seq_check_valid = 1U;
+
+        /*
+         * chirp 0을 찾았으므로
+         * 이 SEQ가 현재 PL frame이다.
+         */
+        pl_frame_seq = active_pkt->seq;
+        pl_frame_synced = 1U;
+
+
+        /*
+         * 첫 동기화만 UART 출력
+         */
+        if (first_frame_sync_printed == 0U)
+        {
+            first_frame_sync_printed = 1U;
+            xil_printf("PL frame sync: SEQ=%u chirp=0\r\n", (unsigned)pl_frame_seq);
+        }
+
+        /*
+         * CFAR S2MM을 먼저 arm
+         */
+        start_cfar_s2mm_frame();
+    }
+
+
+    /* 
+     * frame 중간
+     * SEQ가 같아야 하고
+     * chirp가 정확히 0,1,2,...127 순서여야 한다.
+     */
+    else
+    {
+        if ((pl_frame_synced == 0U) || (active_pkt->seq != pl_frame_seq) || (active_pkt->chirp != (u8)pl_chirp_count))
+        {
+            frame_sync_error_count++;
+            pipeline_sync_fault = 1U;
+
+            xil_printf("FRAME SYNC ERROR " "seq=%u exp_seq=%u " "chirp=%u exp_chirp=%u " "udp_ovf=%u det_ovf=%u\r\n",
             (unsigned)active_pkt->seq,
-            (unsigned)expected_seq,
-            (unsigned)frame_seq_gap_count,
-            (unsigned)radar_get_overflow_count()
-        );
-    }
-}
+            (unsigned)pl_frame_seq,
+            (unsigned)active_pkt->chirp,
+            (unsigned)pl_chirp_count,
+            (unsigned)radar_get_overflow_count(),
+            (unsigned)det_overflow
+            );
 
-last_frame_seq = active_pkt->seq;
-
-frame_seq_check_valid = 1U;
-
-    /*
-     * chirp 0을 찾았으므로
-     * 이 SEQ가 현재 PL frame이다.
-     */
-    pl_frame_seq = active_pkt->seq;
-    pl_frame_synced = 1U;
-
-
-    /*
-     * 첫 동기화만 UART 출력
-     */
-    if (first_frame_sync_printed == 0U)
-    {
-        first_frame_sync_printed = 1U;
-        xil_printf("PL frame sync: SEQ=%u chirp=0\r\n", (unsigned)pl_frame_seq);
+            return;
+        }
     }
 
-    /*
-     * CFAR S2MM을 먼저 arm
-     */
-    start_cfar_s2mm_frame();
-}
+    u32 base = (u32)active_pkt->chirp * 256U;
 
+    //for (u32 i = 0U; i < 256U; i++)
+    //{
+    //     u32 cur = active_pkt->iq[i];
+    //   u32 bg  = first_img[base + i];
 
-/* 
- * frame 중간
- * SEQ가 같아야 하고
- * chirp가 정확히 0,1,2,...127 순서여야 한다.
- */
-else
-{
-    if ((pl_frame_synced == 0U) || (active_pkt->seq != pl_frame_seq) || (active_pkt->chirp != (u8)pl_chirp_count))
-    {
-        frame_sync_error_count++;
+    //     s16 cur_lo = (s16)(cur & 0xFFFFU);
+    //     s16 cur_hi = (s16)((cur >> 16) & 0xFFFFU);
 
-        pipeline_sync_fault = 1U;
+    //   s16 bg_lo = (s16)(bg & 0xFFFFU);
+    //   s16 bg_hi = (s16)((bg >> 16) & 0xFFFFU);
 
-        xil_printf(
-    "FRAME SYNC ERROR "
-    "seq=%u exp_seq=%u "
-    "chirp=%u exp_chirp=%u "
-    "udp_ovf=%u det_ovf=%u\r\n",
-    (unsigned)active_pkt->seq,
-    (unsigned)pl_frame_seq,
-    (unsigned)active_pkt->chirp,
-    (unsigned)pl_chirp_count,
-    (unsigned)radar_get_overflow_count(),
-    (unsigned)det_overflow
-);
+    //   s16 diff_lo = (s16)((s32)cur_lo - (s32)bg_lo);
+    //   s16 diff_hi = (s16)((s32)cur_hi - (s32)bg_hi);
 
-        return;
-    }
-}
+    //     active_pkt->iq[i] = ((u32)(u16)cur_lo << 16) | (u32)(u16)cur_hi;
+    //}
 
-u32 base = (u32)active_pkt->chirp * 256U;
-
-for (u32 i = 0U; i < 256U; i++)
-{
-    u32 cur = active_pkt->iq[i];
-    u32 bg  = first_img[base + i];
-
-    s16 cur_lo = (s16)(cur & 0xFFFFU);
-    s16 cur_hi = (s16)((cur >> 16) & 0xFFFFU);
-
-    s16 bg_lo = (s16)(bg & 0xFFFFU);
-    s16 bg_hi = (s16)((bg >> 16) & 0xFFFFU);
-
-    s16 diff_lo = (s16)((s32)cur_lo - (s32)bg_lo);
-
-    s16 diff_hi = (s16)((s32)cur_hi - (s32)bg_hi);
-
-    active_pkt->iq[i] = ((u32)(u16)diff_hi << 16) | (u32)(u16)diff_lo;
-}
-
-start_mm2s_128(&active_pkt->iq[0]); //실제 dma 구동 
-mm2s_state = MM2S_ANT0; // 안테나0 다 보냈다는 의미 
+    start_mm2s_128(&active_pkt->iq[0]); //실제 dma 구동 
+    mm2s_state = MM2S_ANT0; // 안테나0 다 보냈다는 의미 
 
 }
 
@@ -1282,19 +1244,19 @@ static void service_cfar_result(void)
 
                 // 같은 main lobe 안에서는
                 // 더 센 놈으로 대표 peak 교체 
-                if (value > out_point.power[i])
-                {
-                    out_point.range_bin[i] = (u8)range_bin;
-                    out_point.doppler_bin[i] = (u8)doppler_bin;
-                    out_point.power[i] = value;
-                }
+                //if (value > out_point.power[i])
+                // {
+                //    out_point.range_bin[i] = (u8)range_bin;
+                //    out_point.doppler_bin[i] = (u8)doppler_bin;
+                //    out_point.power[i] = value;
+                //}
 
                 break;
             }
         }
         if (!inside_existing_peak) // main로브 안에 위치하지 않는다면
         {
-            if (out_point.count < 10U) // 프레임당 5개 까지만 넣기
+            if (out_point.count < 20U) // 프레임당 15개 까지만 넣기
             {
                 u32 i = out_point.count;
 
@@ -1358,71 +1320,12 @@ static void service_cfar_result(void)
              */
             if (best_target.valid)
             {
-                if (out_point.count == 1U)
-            {
-                xil_printf("(%u,%d)\r\n",
-                    (unsigned)out_point.range_bin[0],
-                    doppler_relative_bin(out_point.doppler_bin[0])
-                );
-            }
-            else if (out_point.count == 2U)
-            {
-                xil_printf("(%u,%d)(%u,%d)\r\n",
-                    (unsigned)out_point.range_bin[0],
-                    doppler_relative_bin(out_point.doppler_bin[0]),
+                for (u32 i = 0U; i < out_point.count; i++)
+                {
+                    xil_printf("(%u,%d)", (unsigned)(((u32)out_point.range_bin[i] + 3U) & 0x7FU), doppler_relative_bin(out_point.doppler_bin[i]));
+                }
 
-                    (unsigned)out_point.range_bin[1],
-                    doppler_relative_bin(out_point.doppler_bin[1])
-                );
-            }
-            else if (out_point.count == 3U)
-            {
-                xil_printf("(%u,%d)(%u,%d)(%u,%d)\r\n",
-                    (unsigned)out_point.range_bin[0],
-                    doppler_relative_bin(out_point.doppler_bin[0]),
-
-                    (unsigned)out_point.range_bin[1],
-                    doppler_relative_bin(out_point.doppler_bin[1]),
-
-                    (unsigned)out_point.range_bin[2],
-                    doppler_relative_bin(out_point.doppler_bin[2])
-                );
-            }
-            else if (out_point.count == 4U)
-            {
-                xil_printf("(%u,%d)(%u,%d)(%u,%d)(%u,%d)\r\n",
-                    (unsigned)out_point.range_bin[0],
-                    doppler_relative_bin(out_point.doppler_bin[0]),
-
-                    (unsigned)out_point.range_bin[1],
-                    doppler_relative_bin(out_point.doppler_bin[1]),
-
-                    (unsigned)out_point.range_bin[2],
-                    doppler_relative_bin(out_point.doppler_bin[2]),
-
-                    (unsigned)out_point.range_bin[2],
-                    doppler_relative_bin(out_point.doppler_bin[3])
-                );
-            }
-            else if (out_point.count >= 5U)
-            {
-                xil_printf("(%u,%d)(%u,%d)(%u,%d)(%u,%d)(%u,%d)\r\n",
-                    (unsigned)out_point.range_bin[0],
-                    doppler_relative_bin(out_point.doppler_bin[0]),
-
-                    (unsigned)out_point.range_bin[1],
-                    doppler_relative_bin(out_point.doppler_bin[1]),
-
-                    (unsigned)out_point.range_bin[2],
-                    doppler_relative_bin(out_point.doppler_bin[2]),
-                    
-                    (unsigned)out_point.range_bin[3],
-                    doppler_relative_bin(out_point.doppler_bin[3]),
-                    
-                    (unsigned)out_point.range_bin[4],
-                    doppler_relative_bin(out_point.doppler_bin[4])
-                );
-            }
+             xil_printf("\r\n");
             }
         }
 
