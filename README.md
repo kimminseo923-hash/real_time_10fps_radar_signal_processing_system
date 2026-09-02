@@ -27,4 +27,5 @@ UDP server 예제 생성
 - vivado에서 dma - 레인지 윈도잉 포트 - fft - 전치 - 도플러 윈도잉 포트 - fft 순으로 axi 통신규격을 고려해서 연결해야한다.
 - main문 변경
 - udp_perf 관련 c와 해더를 제거
-- radar_udp.c와 해더 radar_tcp.c와 해더 생성, tcp는 레이더에 명령을 보내는 용도 , udp는 패킷을 지속적으로 수신받는 용도 
+- radar_udp.c와 해더 radar_tcp.c와 해더 생성, tcp는 레이더에 명령을 보내는 용도 , udp는 패킷을 지속적으로 수신받는 용도
+- "hamming_128.mem" 를 비바도 프로젝트에 넣어줘야한다.
