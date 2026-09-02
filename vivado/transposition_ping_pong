@@ -1,0 +1,231 @@
+module transposition_ping_pong(
+    input  wire         clk,
+    input  wire         rst_n,
+
+    input  wire         s_axis_valid,
+    output wire         s_axis_ready,
+    input  wire [31:0]  s_axis_data,
+    input  wire         s_axis_last,
+
+    output reg  [31:0]  m_axis_tdata,
+    output reg          m_axis_tvalid,
+    input  wire         m_axis_tready,
+    output reg          m_axis_tlast
+);
+
+(* ram_style = "block" *)reg [31:0] buffer [0:32767];
+
+reg [6:0] wt_count;
+reg [6:0] wt_line_cnt;
+
+reg wr_ant_sel;
+
+reg [14:0] rd_addr;
+wire [14:0] wr_addr;
+wire write_fire;
+wire read_fire;
+
+
+reg output_frame_last;
+reg buf_full;
+
+assign write_fire = s_axis_valid && s_axis_ready;
+assign read_fire = m_axis_tvalid && m_axis_tready;
+assign s_axis_ready = !buf_full;
+
+
+
+assign wr_addr = {wr_ant_sel, wt_count, wt_line_cnt};
+
+
+wire frame_write_done;
+
+assign frame_write_done =
+    write_fire              &&
+    (wr_ant_sel  == 1'b1)   &&
+    (wt_count    == 7'd127) &&
+    (wt_line_cnt == 7'd127);
+
+
+wire frame_read_done;
+
+assign frame_read_done = read_fire && output_frame_last;
+
+
+wire ram_rd_en;
+
+assign ram_rd_en = buf_full &&(!m_axis_tvalid ||(read_fire && !output_frame_last));
+
+always @(posedge clk) begin
+
+    if (write_fire) begin
+        buffer[wr_addr] <= s_axis_data;
+    end
+
+end
+
+always @(posedge clk) begin
+
+    if (ram_rd_en) begin
+        m_axis_tdata <= buffer[rd_addr];
+    end
+
+end
+
+
+always @(posedge clk) begin
+
+    if (!rst_n) begin
+
+        wt_count    <= 7'd0;
+        wt_line_cnt <= 7'd0;
+        wr_ant_sel  <= 1'b0;
+
+    end
+
+    else if (write_fire) begin
+
+        if (!wr_ant_sel) begin
+
+            if (wt_count == 7'd127) begin
+
+                wt_count   <= 7'd0;
+                wr_ant_sel <= 1'b1;
+
+            end
+
+            else begin
+
+                wt_count <= wt_count + 7'd1;
+
+            end
+
+        end
+
+        else begin
+
+            if (wt_count == 7'd127) begin
+
+                wt_count   <= 7'd0;
+                wr_ant_sel <= 1'b0;
+
+                if (wt_line_cnt == 7'd127) begin
+
+                    wt_line_cnt <= 7'd0;
+
+                end
+
+                else begin
+
+                    wt_line_cnt <= wt_line_cnt + 7'd1;
+
+                end
+
+            end
+
+            else begin
+
+                wt_count <= wt_count + 7'd1;
+
+            end
+
+        end
+
+    end
+
+end
+
+always @(posedge clk) begin
+
+    if (!rst_n) begin
+
+        buf_full <= 1'b0;
+
+    end
+
+    else begin
+
+        case ({frame_write_done, frame_read_done})
+            2'b10: begin
+
+                buf_full <= 1'b1;
+
+            end
+
+            2'b01: begin
+
+                buf_full <= 1'b0;
+
+            end
+
+            2'b11: begin
+
+                buf_full <= 1'b1;
+
+            end
+
+            default: begin
+
+                buf_full <= buf_full;
+
+            end
+
+        endcase
+
+    end
+
+end
+
+always @(posedge clk) begin
+
+    if (!rst_n) begin
+
+        rd_addr <= 15'd0;
+
+        m_axis_tvalid <= 1'b0;
+        m_axis_tlast  <= 1'b0;
+
+        output_frame_last <= 1'b0;
+
+    end
+
+    else begin
+        if (ram_rd_en) begin
+
+            m_axis_tvalid <= 1'b1;
+
+            m_axis_tlast <= (rd_addr[6:0] == 7'd127);
+
+            output_frame_last <= (rd_addr == 15'd32767);
+
+            if (rd_addr == 15'd32767) begin
+
+                rd_addr <= 15'd0;
+
+            end
+
+            else begin
+
+                rd_addr <= rd_addr + 15'd1;
+
+            end
+
+        end
+
+        else if (frame_read_done) begin
+
+            rd_addr <= 15'd0;
+
+            m_axis_tvalid <= 1'b0;
+            m_axis_tlast  <= 1'b0;
+
+            output_frame_last <= 1'b0;
+
+        end
+
+    end
+
+end
+
+
+endmodule
