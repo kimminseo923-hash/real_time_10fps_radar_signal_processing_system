@@ -1,7 +1,7 @@
 # real_time_10fps_radar_signal_processing_system
 프로젝트2 를 기반으로 윈도잉,전치 ip를 추가하여 pl 영역에서 레이더 처리 파이프라인을 구현
 rtl로 짠 7x7커널로 수정(128 x 128 이미지로 변경)
-radar - udp - 패킷 수신(체크) - dma 구동 - pl - hamming windowing - fft ip - 전치 - hamming windowing - fft ip - cfar ca - dma - 출력
+radar - udp - 패킷 수신(체크) - 최초 이미지 1장은 배경 차분용으로 저장 - dma 구동 - pl - hamming windowing - fft ip - 전치 - hamming windowing - fft ip - cfar ca - dma - 출력
 
 vivado에서 비트스트림을 생성한걸 기반으로 플렛폼을 만든 경우 다음을 진행해야함 C:/Users/kimmi/vitis_work/(Recent Workspaces)/(플렛폼 이름)/ps7_cortexa9_0/standalone_ps7_cortexa9_0/bsp/libsrc/lwip220/src/lwip-2.2.0/contrib/ports/xilinx/netif/xemacpsif_physpeed.c
 를 로컬디스크c or 위치에따라 다른 곳에서 검색후 맨 아래에 
