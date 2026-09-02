@@ -1,0 +1,192 @@
+module windowing(
+    input wire clk,
+    input wire n_rst,
+    input wire [31:0]data_range_in,
+    output reg [31:0]data_range_out,
+    
+    input wire [31:0]data_doppler_in,
+    output reg [31:0]data_doppler_out,
+    
+    input wire s_axis_tvalid_range,
+    output wire s_axis_tready_range,
+   
+    output wire m_axis_tvalid_range,
+    input wire m_axis_tready_range,
+    
+    input wire s_axis_tvalid_doppler,
+    output wire s_axis_tready_doppler,
+    
+    input  wire s_axis_tlast_range,
+    input  wire s_axis_tlast_doppler,
+
+    output wire m_axis_tlast_range,
+    output wire m_axis_tlast_doppler,
+    
+    output wire m_axis_tvalid_doppler,
+    input wire m_axis_tready_doppler
+
+    );
+    reg [6:0]sample_cnt;
+    reg [7:0]line_cnt; // 128 x 2 장이 되면 상태를 전환시키고 도플러 빈을 받는 모드로 진입한다
+    reg state; // 0이면 레인지 1이면 도플러
+    
+    (* rom_style = "distributed" *)reg signed [15:0] window_rom [0:127];
+    initial begin
+    $readmemh("hamming_128.mem", window_rom); 
+    end
+    
+    wire s_axis_tvalid_int;
+    wire s_axis_tready_int;
+
+    reg  m_axis_tvalid_int;
+    wire m_axis_tready_int;
+
+    reg out_state;
+    
+    wire s_axis_tlast_int;
+
+    assign s_axis_tlast_int = (state == 1'b0) ? s_axis_tlast_range : s_axis_tlast_doppler;
+    reg m_axis_tlast_int;
+
+    assign m_axis_tlast_range = m_axis_tlast_int && (out_state == 1'b0);
+
+    assign m_axis_tlast_doppler = m_axis_tlast_int && (out_state == 1'b1);
+
+
+    // ----------------------------
+    // INPUT MUX / READY DEMUX
+    // ----------------------------
+
+    assign s_axis_tvalid_int = (state == 1'b0) ? s_axis_tvalid_range : s_axis_tvalid_doppler;
+    assign s_axis_tready_range = (state == 1'b0) ? s_axis_tready_int : 1'b0;
+    assign s_axis_tready_doppler = (state == 1'b1) ? s_axis_tready_int : 1'b0;
+
+
+    assign m_axis_tready_int = (out_state == 1'b0) ? m_axis_tready_range : m_axis_tready_doppler;
+
+    
+    // int는 뼈대 거기다가 state를 가지고 지금 어디 아웃이 1인지 표현 
+
+    assign m_axis_tvalid_range = m_axis_tvalid_int && (out_state == 1'b0);
+    assign m_axis_tvalid_doppler = m_axis_tvalid_int && (out_state == 1'b1);
+
+
+    assign s_axis_tready_int = (~m_axis_tvalid_int) || m_axis_tready_int;
+    
+    //assign s_axis_tready = (~m_axis_tvalid) || m_axis_tready; // 10의 경우에만 꺼진다 00의 상황은 내가 1bit 보관 가능하니 받는거
+    
+    
+    wire signed [15:0] win_parameter;
+    assign win_parameter = window_rom[sample_cnt];
+  
+    wire signed [15:0] re_in_range;
+    wire signed [15:0] im_in_range;
+
+    wire signed [15:0] re_in_doppler;
+    wire signed [15:0] im_in_doppler;
+
+    assign re_in_range = data_range_in[15:0];
+    assign im_in_range = data_range_in[31:16];
+    
+    assign re_in_doppler = data_doppler_in[15:0];
+    assign im_in_doppler = data_doppler_in[31:16];
+
+    wire signed [31:0] re_mult;
+    wire signed [31:0] im_mult;
+    wire signed [31:0] re_scaled;
+    wire signed [31:0] im_scaled;
+    
+    assign re_mult = (state) ? (win_parameter * re_in_doppler):(win_parameter * re_in_range);
+    assign im_mult = (state) ? (win_parameter * im_in_doppler):(win_parameter * im_in_range);
+    
+    assign re_scaled = re_mult >>> 15;
+    assign im_scaled = im_mult >>> 15;
+    //assign s_axis_tready = m_axis_tready; // 앞이 유효하다는건 뒤도 유효하다는 의미, 그런데 유효 데이터를 위해 1clk 딜레이가 필요 
+    //axi 통신에서 master는 ready를 기다리면 안된다.
+    //s_axis_tready - 뒤가 열려있어야 받을수 있다.
+    //s_axis_tvlaid - 이게 켜지는 순간 데이터는 유효하다 
+    //m_axis_tvalid - 이건 데이터와 함께 켜져야한다. 
+    //m_axis_tready - 이건 뒤쪽이 준비되었단 의미다.
+    
+    
+    //뒤가 준비가 된다 - 앞에 받을수 있다고 알려준다 - 핸드쉐이크 발생 - 데이터가 유효해진다 인데 뒤가 준비가 되려면 얘가 먼저 준비가 되어 있어야함 근데 그러려면 
+    //데이터가 와야함 
+    //즉 뒤의 레디 신호가 - 앞의 레디 신호로 가고 - 앞의 valid를 받고 데이터를 받아서 - 다음 clk에 뒤에다가 전달한다
+    
+    always @(posedge clk)begin
+    if (!n_rst) begin
+    sample_cnt <= 7'd0;
+    line_cnt   <= 8'd0;
+    state      <= 1'b0;
+
+    out_state         <= 1'b0;
+
+    m_axis_tvalid_int <= 1'b0;
+    m_axis_tlast_int  <= 1'b0;
+
+    data_range_out   <= 32'd0;
+    data_doppler_out <= 32'd0;
+    
+    end
+    else if(s_axis_tready_int) begin  // 받을 준비가 안됬다면 전부 정지
+     m_axis_tlast_int  <= 1'b0;// 여따가 넣어서 펄스신호로 만들기 
+         
+         //m_axis_tvalid <= s_axis_tvalid;// 핸드쉐이크가 이뤄 질 경우에 다음 clk에서 유효한 값이 나간다 , 만약 핸드쉐이크가 꺼지더라도 0이 나가줌
+         m_axis_tvalid_int <= s_axis_tvalid_int;
+         
+         if(s_axis_tvalid_int) begin  // 앞에서 데이터가 안 온다면? 이전껄 잡아줄거임
+             out_state <= state;
+             
+             case(state)
+             0:begin
+                 data_range_out <= {im_scaled[15:0],re_scaled[15:0]};
+                 
+                 if(sample_cnt == 127)begin
+                     
+                     sample_cnt <= 0;
+                     
+                     m_axis_tlast_int <= 1'b1;
+                     
+                     if(line_cnt == 255)begin
+                         line_cnt <= 0;
+                         state <= 1;
+                     end
+                     else begin
+                     line_cnt <= line_cnt + 1;
+                     end
+                 end 
+                 else begin
+                     sample_cnt <= sample_cnt + 1;
+                    
+                 end
+             
+             end
+             1:begin
+                 data_doppler_out <= {im_scaled[15:0],re_scaled[15:0]};
+             
+                 if(sample_cnt == 127)begin
+                     
+                     sample_cnt <= 0;
+                     
+                     m_axis_tlast_int <= 1'b1;
+                     
+                     if(line_cnt == 255)begin
+                         line_cnt <= 0;
+                         state <= 0;
+                     end
+                     else begin
+                     line_cnt <= line_cnt + 1;
+                     end
+                 end 
+                 else begin
+                     sample_cnt <= sample_cnt + 1;
+                     
+                 end
+             
+             end
+             endcase
+             end
+         end
+    
+    end
+endmodule
