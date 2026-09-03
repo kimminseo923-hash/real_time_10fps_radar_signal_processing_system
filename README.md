@@ -8,10 +8,11 @@ vivado에서 비트스트림을 생성한걸 기반으로 플렛폼을 만든 �
 // Vitis 2025.x lwip220 Linker Error Fix (Dummy Function) 
 void MacConfig_SgmiiPcs(XEmacPs *xemacpsp, u32_t phy_addr) { (void)xemacpsp; (void)phy_addr; } 를 추가해줄것
 
-이후 그 플렛폼 위에서 app을 만들고 radar_udp,tcp 넷을 추가해야한다 이는 미리 pc에서 4개의 파일을(txt 형식 안됨) 만들고 src(우클릭) -> import 방식으로 추가해주기
+이후 그 플렛폼 위에서 app을 만들고 radar_udp,tcp 넷을 추가해야한다 
+미리 pc에서 4개의 파일을(txt 형식 안됨) 만들고 src(우클릭) -> import 방식으로 추가해주기
 cmake가서 기존의 udp의 collect 문 지우고 
 collect (PROJECT_LIB_SOURCES radar_udp.c)
-collect (PROJECT_LIB_SOURCES radar_tcp.c) 추가해주기
+collect (PROJECT_LIB_SOURCES radar_tcp.c) 를 추가해주기
 이후 있던 udp 예제의 c h 지우고 main 수정해주면 된다.
 
 vitis는 tcp_client 예제 이용하고 main문과 tcp_pref 말고는 수정사항이 없었다 zynq에서 타이머 키는것 진행해야하고 예제에서 필요로하는 설정 조건 맞추는것은 따로 진행해야한다.
