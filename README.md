@@ -13,7 +13,7 @@ void MacConfig_SgmiiPcs(XEmacPs *xemacpsp, u32_t phy_addr) { (void)xemacpsp; (vo
 cmake가서 기존의 udp의 collect 문 지우고 
 collect (PROJECT_LIB_SOURCES radar_udp.c)
 collect (PROJECT_LIB_SOURCES radar_tcp.c) 를 추가해주기
-이후 있던 udp 예제의 c h 지우고 main 수정해주면 된다.
+이후 있던 udp_pref_server 예제의 c 파일과 h(헤더) 지우고 main 수정해주면 된다.
 
 vitis는 tcp_client 예제 이용하고 main문과 tcp_pref 말고는 수정사항이 없었다 zynq에서 타이머 키는것 진행해야하고 예제에서 필요로하는 설정 조건 맞추는것은 따로 진행해야한다.
 
