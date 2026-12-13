@@ -1,38 +1,55 @@
 # Real-Time FMCW Radar Signal Processing on Eclypse Z7
 
-The Zynq-7000 programmable logic applies windowing before both the range and Doppler FFTs, then runs a streaming 2-D CA-CFAR detector written in Verilog. The live system sends command `03` to the radar over TCP, receives samples over UDP, and sends detection coordinates to the PC over UART.
+A single AXI DMA connects the Zynq-7000 processor to a streaming FPGA pipeline. The FPGA runs two windowed FFTs and 2-D CA-CFAR. The processor selects up to 20 range–Doppler bin pairs per frame for UART output.
 
-Infineon 24 GHz 레이더에서 들어오는 **2채널 데이터를 초당 16프레임씩** 처리하고 PC에서 검출 결과를 확인했습니다. 직접 설계한 2차원 CA-CFAR(Cell Averaging Constant False Alarm Rate) 회로는 라인 버퍼로 이웃 셀을 모으고, 출력이 지연될 때 앞단의 데이터와 제어 신호를 함께 멈춥니다.
+Infineon 24 GHz 레이더의 **2채널 데이터를 16 FPS로 처리**하는 시스템입니다. FPGA에서 거리·도플러 변환과 검출을 수행하고, Arm 프로세서가 검출 결과에서 인접한 중복 후보를 걸러 PC에 좌표를 전송합니다.
 
-[실시간 시스템](#live) · [CA-CFAR 구조](#rtl) · [검증 결과](#results) · [코드와 실행 조건](#setup)
+[실시간 시스템](#live) · [좌표 선별과 UART](#uart) · [CA-CFAR 구조](#rtl) · [검증 결과](#results) · [공개 코드](#setup)
 
 <a id="live"></a>
 
 ## 실시간 시스템
 
-레이더에 **TCP로 제어 명령 `03`을 전송**합니다. 레이더가 보내는 측정 데이터는 PS가 UDP로 수신하고, 처리 후 검출 좌표를 UART로 PC에 전송합니다.
-
-실내 실험에서 두 채널의 128 × 128 프레임을 16 FPS로 수신해 관측 구간 동안 프레임 유실 없이 처리했습니다. 복도에서 사람이 약 13~15 m 떨어져 있을 때도 검출을 확인했습니다. 이 거리는 해당 실험에서 관측한 값입니다.
+PS는 TCP로 레이더에 모드 4 설정(`03WI 4`)을 요청하고, 준비가 확인되면 UDP 수신 큐에서 데이터를 읽습니다. **AXI DMA 한 개(DMA0)**의 MM2S 채널이 입력을 PL로 보내고, S2MM 채널이 CFAR 결과를 DDR에 기록합니다.
 
 ```mermaid
 flowchart TD
-    CTRL["제어 명령 03"] -->|TCP| RAD["Infineon 24 GHz · 2채널"]
-    RAD -->|UDP · 측정 데이터| RX["PS · 패킷 수신 및 메모리 저장"]
-    RX -->|DMA0| WR["PL · 거리 방향 윈도잉"]
-    WR --> R["PL · Range FFT"]
-    R -->|DMA0 결과 저장| MEM["MEM · Range FFT 결과 누적"]
-    MEM -->|필요량 누적 후 DMA1로 한 줄씩 전송| WD["PL · 도플러 방향 윈도잉"]
-    WD --> D["PL · Doppler FFT"]
-    D --> C["PL · 2-D CA-CFAR"]
-    C -->|DMA1 · 검출 결과 반환| PS["PS · 검출 좌표 추출"]
-    PS -->|UART 좌표 전송| PC["PC · 시각화"]
+    CTRL["PS · 레이더 모드 4 설정"] -->|TCP · 03WI 4| RAD["Infineon 24 GHz · 2채널"]
+    RAD -->|UDP| RX["PS · DDR 수신 큐"]
+    subgraph PL["PL · 신호 처리"]
+        WR["거리 방향 윈도잉"] --> R["Range FFT"]
+        R --> T["전치 버퍼"]
+        T --> WD["도플러 방향 윈도잉"]
+        WD --> D["Doppler FFT"]
+        D --> C["2-D CA-CFAR"]
+    end
+    RX -->|DMA0 · MM2S| WR
+    C -->|DMA0 · S2MM| MEM["DDR · 두 안테나의 CFAR 결과"]
+    MEM --> SEL["PS · ANT0 후보 선별 및 좌표 보정"]
+    SEL -->|UART · 최대 20개 좌표 쌍| PC["PC · 시각화"]
 ```
 
-**1단계 · 거리 처리** — PS가 레이더 패킷을 수신하면 DMA0로 입력 데이터를 PL에 보냅니다. PL은 입력 샘플에 윈도우를 적용한 뒤 Range FFT를 수행합니다. DMA0는 그 결과를 메모리에 다시 저장합니다.
+| 구간 | 프레임 처리 방식 |
+| --- | --- |
+| 입력 · MM2S | 128개 Chirp 각각에서 ANT0, ANT1 순으로 복소 샘플 128개씩 전송합니다. 한 번에 512바이트, 프레임당 256회입니다. |
+| PL 내부 | 거리 방향 윈도잉과 Range FFT를 거친 값을 전치 버퍼에서 거리 빈별로 재배열합니다. 도플러 방향 윈도잉과 Doppler FFT를 거쳐 CA-CFAR로 전달합니다. |
+| 출력 · S2MM | 안테나별 128행, 총 256행을 DDR로 받습니다. 행마다 32비트 값 128개가 있어 프레임당 128 KiB입니다. |
+| PS 후처리 | DMA가 기록을 끝낸 행부터 검사합니다. 256행의 수신과 검사를 모두 마치면 선별한 좌표를 출력합니다. |
 
-**2단계 · 도플러 처리와 검출** — Range FFT 결과가 메모리에 충분히 쌓이면 DMA1이 한 줄씩 읽어 PL로 전송합니다. PL은 각 줄에 도플러 방향 윈도우를 적용한 뒤 Doppler FFT와 CA-CFAR를 차례로 수행합니다. PS는 DMA1을 통해 검출 결과를 받아 좌표를 추출하고 UART로 PC에 전송합니다.
+실내 시연에서 두 채널의 128 × 128 프레임을 16 FPS로 수신해 관측 구간 동안 프레임 유실 없이 처리했습니다. 복도 실험에서는 약 13~15 m 떨어진 사람을 검출했습니다. 이 거리는 해당 실험에서 관측한 값입니다.
 
-실시간 시연의 UART 결과는 printf 로 함수로 처리 했습니다. 받아서 matlab에서 해석하고 누적 결과를 표시합니다. 
+<a id="uart"></a>
+
+## PS 좌표 선별과 UART 출력
+
+PL에서 DDR로는 두 안테나의 전체 검출 맵을 전송합니다. PS의 `service_cfar_result()`가 **ANT0에서 좌표를 선별**하고, `xil_printf()`가 그 결과를 UART로 출력합니다.
+
+1. **후보 추출** — 현재 프레임에서 ANT0의 CFAR 출력 전력이 50,000을 초과하는 셀을 후보로 사용합니다.
+2. **인접 중복 억제** — 이미 선택한 점과 비교해 거리 빈과 도플러 빈의 차이가 모두 3 이하면 새 후보를 건너뜁니다. 먼저 선택한 점을 유지하므로 인접 영역의 최댓값을 보장하지 않습니다.
+3. **개수 제한** — 프레임당 최대 20개를 보관합니다. 목록이 가득 차면 인접 중복 검사를 통과한 새 후보가 현재 최약 후보보다 강할 때만 교체합니다.
+4. **좌표 출력** — 첫 프레임은 건너뜁니다. 이후 후보가 있는 프레임에서 보정한 `(거리 빈, 상대 도플러 빈)` 쌍을 이어 쓰고 줄을 바꿉니다. 후보가 없으면 좌표 줄을 출력하지 않습니다.
+
+예를 들어 원시 빈 쌍이 `(10,125)`이면 UART에는 `(13,0)`이 표시됩니다. 거리 빈은 3을 더해 128로 나눈 나머지로, 도플러 빈은 125를 기준으로 128 주기를 반영한 상대값으로 변환합니다. 좌표 메시지에는 전력값이나 물리 단위(m, m/s)가 포함되지 않습니다.
 
 <a id="rtl"></a>
 
@@ -64,7 +81,7 @@ flowchart TD
 
 ### 128 × 256 데이터 200프레임 처리 시간
 
-아래 시간은 200프레임 전체의 측정값입니다. PC는 9세대 Intel Core i5 2.9 GHz, 보드는 Eclypse Z7을 사용했습니다. CFAR 단독 하드웨어 측정에는 DMA 전송이 포함됩니다.
+실시간 시연과 별도로 128 × 256 입력을 사용해 처리 시간을 비교했습니다. 아래 시간은 200프레임 전체의 측정값입니다. PC는 9세대 Intel Core i5 2.9 GHz, 보드는 Eclypse Z7을 사용했습니다. CFAR 단독 하드웨어 측정에는 DMA 전송이 포함됩니다.
 
 | 처리 구간 | MATLAB | Zynq | MATLAB 시간 ÷ Zynq 시간 |
 | --- | ---: | ---: | ---: |
@@ -94,21 +111,20 @@ CFAR 단독 실행 시간은 28.317 ms 줄었고 전체 경로에서는 3.118 ms
 
 <a id="setup"></a>
 
-## 코드와 실행 조건
+## 공개 코드와 검증 환경
+
+위 실시간 시스템은 시연 구성을 설명합니다. 아래 파일은 CA-CFAR RTL과 MATLAB·Vitis 검증에 사용한 소스입니다. 실시간 시스템을 그대로 재현하려면 레이더 통신 및 좌표 출력 펌웨어와 Vivado 설계도 필요합니다.
 
 | 위치 | 역할 |
 | --- | --- |
 | [cfar_full_chain_global_ce_top/](./cfar_full_chain_global_ce_top/) | 전력 계산, 라인 버퍼, 합산, 임계값 판정, DMA 출력에 사용하는 Verilog 모듈 6개 |
-| [vitis_main](./vitis_main) · [tcp_perf_client.c](./tcp_perf_client.c) | 전체 경로의 TCP 수신, DMA0 및 DMA1 제어, PS 전치, 결과 반환 |
+| [vitis_main](./vitis_main) · [tcp_perf_client.c](./tcp_perf_client.c) | FFT 및 CFAR 검증용 데이터 송수신과 DMA 제어 |
 | [vitis_cfar_solo_test/](./vitis_cfar_solo_test/) | DMA0와 CFAR를 직접 연결하는 단독 시험용 Vitis 코드 |
 | [matlab/project2_pfa_test](./matlab/project2_pfa_test) | 잡음 생성, TCP 송수신, 소프트웨어 기준 연산, 오경보 집계 |
 
-### 공개된 MATLAB·Vitis 검증 코드
+### MATLAB·Vitis 검증 코드의 범위
 
-검증 코드에서는 MATLAB이 Zynq 보드에 TCP로 연결해 데이터를 주고받습니다. 이 연결의 상대는 보드입니다. 실시간 시연에서 명령 `03`을 받는 장치는 레이더입니다.
-
-1. **전체 경로**에서는 DMA0로 Range FFT를 수행한 뒤 PS가 DDR의 데이터를 전치합니다. DMA1으로 Doppler FFT와 CA-CFAR를 거쳐 결과를 PC로 반환합니다.
-2. **단독 경로**에서는 DMA0를 CA-CFAR에 바로 연결합니다. MATLAB 기준 연산도 동일한 입력과 처리 단계를 사용해야 단독 비교가 가능합니다. 현재 MATLAB 스크립트의 소프트웨어 처리에는 두 FFT가 포함되므로, 단독 시험에서는 양쪽에 같은 FFT 결과를 입력하도록 맞춥니다.
+공개된 검증 코드에서 MATLAB은 보드와 TCP로 시험 데이터를 주고받습니다. 이때 사용한 Vitis 프로그램과 위 실시간 시연 펌웨어는 데이터 경로와 DMA 구성이 다릅니다. CFAR 단독 검증에서는 하드웨어와 MATLAB 기준 연산에 동일한 FFT 결과를 넣어 비교합니다.
 
 ### MATLAB·Vitis 검증 환경 준비
 
