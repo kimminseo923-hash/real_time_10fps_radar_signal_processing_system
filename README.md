@@ -1,6 +1,6 @@
 # Real-Time FMCW Radar Signal Processing on Eclypse Z7
 
-A streaming 2-D CA-CFAR accelerator in Verilog for the Zynq-7000. The project combines a live radar demonstration with a separate MATLAB and Vitis test bench for measuring processing time and false alarms.
+The Zynq-7000 programmable logic applies windowing before both the range and Doppler FFTs, then runs a streaming 2-D CA-CFAR detector written in Verilog. The live system sends command `03` to the radar over TCP, receives samples over UDP, and sends detection coordinates to the PC over UART.
 
 Infineon 24 GHz 레이더에서 들어오는 **2채널 데이터를 초당 16프레임씩** 처리하고 PC에서 검출 결과를 확인했습니다. 직접 설계한 2차원 CA-CFAR(Cell Averaging Constant False Alarm Rate) 회로는 라인 버퍼로 이웃 셀을 모으고, 출력이 지연될 때 앞단의 데이터와 제어 신호를 함께 멈춥니다.
 
@@ -10,24 +10,29 @@ Infineon 24 GHz 레이더에서 들어오는 **2채널 데이터를 초당 16프
 
 ## 실시간 시스템
 
+레이더에 **TCP로 제어 명령 `03`을 전송**합니다. 레이더가 보내는 측정 데이터는 PS가 UDP로 수신하고, 처리 후 검출 좌표를 UART로 PC에 전송합니다.
+
 실내 실험에서 두 채널의 128 × 128 프레임을 16 FPS로 수신해 관측 구간 동안 프레임 유실 없이 처리했습니다. 복도에서 사람이 약 13~15 m 떨어져 있을 때도 검출을 확인했습니다. 이 거리는 해당 실험에서 관측한 값입니다.
 
 ```mermaid
 flowchart TD
-    RAD["Infineon 24 GHz · 2채널"] -->|UDP| RX["PS · 패킷 수신 및 메모리 저장"]
-    RX -->|DMA0| R["PL · Range FFT"]
+    CTRL["제어 명령 03"] -->|TCP| RAD["Infineon 24 GHz · 2채널"]
+    RAD -->|UDP · 측정 데이터| RX["PS · 패킷 수신 및 메모리 저장"]
+    RX -->|DMA0| WR["PL · 거리 방향 윈도잉"]
+    WR --> R["PL · Range FFT"]
     R -->|DMA0 결과 저장| MEM["MEM · Range FFT 결과 누적"]
-    MEM -->|필요량 누적 후 DMA1로 한 줄씩 전송| D["PL · Doppler FFT"]
+    MEM -->|필요량 누적 후 DMA1로 한 줄씩 전송| WD["PL · 도플러 방향 윈도잉"]
+    WD --> D["PL · Doppler FFT"]
     D --> C["PL · 2-D CA-CFAR"]
     C -->|DMA1 · 검출 결과 반환| PS["PS · 검출 좌표 추출"]
     PS -->|UART 좌표 전송| PC["PC · 시각화"]
 ```
 
-**1단계 · 거리 처리** — PS가 레이더 패킷을 수신하면 DMA0로 입력 데이터를 PL에 보냅니다. 이 단계에서 PL은 Range FFT만 수행하고, DMA0가 결과를 메모리에 다시 저장합니다.
+**1단계 · 거리 처리** — PS가 레이더 패킷을 수신하면 DMA0로 입력 데이터를 PL에 보냅니다. PL은 입력 샘플에 윈도우를 적용한 뒤 Range FFT를 수행합니다. DMA0는 그 결과를 메모리에 다시 저장합니다.
 
-**2단계 · 도플러 처리와 검출** — Range FFT 결과가 메모리에 충분히 쌓이면 DMA1이 한 줄씩 읽어 PL로 전송합니다. PL은 Doppler FFT와 CA-CFAR를 차례로 수행합니다. PS는 DMA1을 통해 검출 결과를 받아 좌표를 추출하고 UART로 PC에 전송합니다.
+**2단계 · 도플러 처리와 검출** — Range FFT 결과가 메모리에 충분히 쌓이면 DMA1이 한 줄씩 읽어 PL로 전송합니다. PL은 각 줄에 도플러 방향 윈도우를 적용한 뒤 Doppler FFT와 CA-CFAR를 차례로 수행합니다. PS는 DMA1을 통해 검출 결과를 받아 좌표를 추출하고 UART로 PC에 전송합니다.
 
-아래 성능 측정에 사용한 **TCP 일괄 시험**은 실시간 시연과 별도로 진행했습니다. 실시간 시연의 UDP 수신부와 UART 시각화 프로그램은 공개 소스에 포함되어 있지 않습니다.
+실시간 시연의 UDP 수신부와 UART 시각화 프로그램은 공개 소스에 포함되어 있지 않습니다.
 
 <a id="rtl"></a>
 
@@ -57,7 +62,7 @@ flowchart TD
 
 ## 검증 결과
 
-### 128 × 256 데이터 200프레임 일괄 처리
+### 128 × 256 데이터 200프레임 처리 시간
 
 아래 시간은 200프레임 전체의 측정값입니다. PC는 9세대 Intel Core i5 2.9 GHz, 보드는 Eclypse Z7을 사용했습니다. CFAR 단독 하드웨어 측정에는 DMA 전송이 포함됩니다.
 
@@ -66,7 +71,7 @@ flowchart TD
 | CA-CFAR 단독 | 84.577 ms | 56.260 ms | **1.50배** |
 | FFT 및 CA-CFAR 전체 | 205.152 ms | 202.034 ms | **1.02배** |
 
-CFAR 단독 실행 시간은 28.317 ms 줄었고 전체 경로에서는 3.118 ms 줄었습니다. TCP 일괄 시험의 전체 경로에는 PS의 행렬 전치와 DMA0 및 DMA1 처리도 포함됩니다. 각 구간의 기여도는 개별 계측이 필요합니다.
+CFAR 단독 실행 시간은 28.317 ms 줄었고 전체 경로에서는 3.118 ms 줄었습니다. 각 구간의 기여도는 개별 계측이 필요합니다.
 
 ### 오경보 확률
 
@@ -98,18 +103,18 @@ CFAR 단독 실행 시간은 28.317 ms 줄었고 전체 경로에서는 3.118 ms
 | [vitis_cfar_solo_test/](./vitis_cfar_solo_test/) | DMA0와 CFAR를 직접 연결하는 단독 시험용 Vitis 코드 |
 | [matlab/project2_pfa_test](./matlab/project2_pfa_test) | 잡음 생성, TCP 송수신, 소프트웨어 기준 연산, 오경보 집계 |
 
-### TCP 일괄 시험의 데이터 경로
+### 공개된 MATLAB·Vitis 검증 코드
 
-MATLAB이 TCP 클라이언트이고 Zynq가 TCP 서버입니다. 파일명이 `tcp_perf_client.c`여도 이 코드의 보드 쪽은 연결을 기다립니다.
+검증 코드에서는 MATLAB이 Zynq 보드에 TCP로 연결해 데이터를 주고받습니다. 이 연결의 상대는 보드입니다. 실시간 시연에서 명령 `03`을 받는 장치는 레이더입니다.
 
 1. **전체 경로**에서는 DMA0로 Range FFT를 수행한 뒤 PS가 DDR의 데이터를 전치합니다. DMA1으로 Doppler FFT와 CA-CFAR를 거쳐 결과를 PC로 반환합니다.
 2. **단독 경로**에서는 DMA0를 CA-CFAR에 바로 연결합니다. MATLAB 기준 연산도 동일한 입력과 처리 단계를 사용해야 단독 비교가 가능합니다. 현재 MATLAB 스크립트의 소프트웨어 처리에는 두 FFT가 포함되므로, 단독 시험에서는 양쪽에 같은 FFT 결과를 입력하도록 맞춥니다.
 
-### 실험 준비
+### MATLAB·Vitis 검증 환경 준비
 
 1. Vivado에서 사용할 경로에 맞게 Zynq PS, AXI DMA 및 처리 IP를 연결합니다. 공개 저장소에는 전체 Vivado 프로젝트, 보드용 XSA와 비트스트림이 포함되어 있지 않습니다.
 2. 확장자가 없는 RTL 파일은 `.v`, Vitis의 C 소스는 `.c`, MATLAB 스크립트는 `.m`으로 복사해 사용합니다. 선택한 경로의 Vitis 소스만 빌드하고 BSP의 lwIP, 타이머, DMA 주소 및 DDR 버퍼 범위를 확인합니다.
-3. PC와 보드를 분리된 실험망에 연결합니다. 보드와 MATLAB의 IP 설정을 일치시키고 TCP 포트 `5001`을 확인합니다. 보드 프로그램을 먼저 실행합니다.
+3. PC와 보드를 분리된 실험망에 연결합니다. MATLAB의 접속 대상 주소에 보드의 IP를 지정하고 검증용 TCP 포트 `5001`을 확인합니다. 보드 프로그램을 먼저 실행합니다.
 4. MATLAB에서 `wgn`을 제공하는 Communications Toolbox를 준비합니다. 기본 시험은 수신 채널 1개, 128 × 256 셀, 200프레임입니다. 프레임마다 4바이트 인덱스와 32비트 복소 샘플 32,768개를 전송합니다.
 5. 처리 결과를 받을 때 프레임 수와 배열 방향을 확인한 뒤, 같은 임계 계수와 유효 영역에서 소프트웨어와 하드웨어의 오검출 수를 비교합니다.
 
@@ -117,6 +122,9 @@ MATLAB이 TCP 클라이언트이고 Zynq가 TCP 서버입니다. 파일명이 `t
 <summary>Vitis 2025.x 및 lwIP 환경 메모</summary>
 
 기존 개발 환경은 Eclypse Z7의 Vitis TCP 예제와 lwIP 2.2.0을 사용했습니다. `MacConfig_SgmiiPcs` 링크 오류가 발생하면 BSP의 PHY 설정과 `xemacpsif_physpeed.c`를 확인하세요. 개발 당시 사용한 빈 함수는 특정 환경의 임시 조치로, 실제 PHY 설정이 필요한 환경에서는 정상적인 초기화를 건너뛸 수 있습니다.
+
+</details>
+
 
 </details>
 
