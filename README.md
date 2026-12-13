@@ -14,16 +14,20 @@ Infineon 24 GHz 레이더에서 들어오는 **2채널 데이터를 초당 16프
 
 ```mermaid
 flowchart TD
-    RAD["Infineon 24 GHz · 2채널"] -->|UDP| IN["PS · 패킷 수신"]
-    IN -->|AXI DMA| R["PL · 윈도우 적용 및 Range FFT"]
-    R --> T["전치 버퍼"]
-    T --> D["PL · 윈도우 적용 및 Doppler FFT"]
+    RAD["Infineon 24 GHz · 2채널"] -->|UDP| RX["PS · 패킷 수신 및 메모리 저장"]
+    RX -->|DMA0| R["PL · Range FFT"]
+    R -->|DMA0 결과 저장| MEM["MEM · Range FFT 결과 누적"]
+    MEM -->|필요량 누적 후 DMA1로 한 줄씩 전송| D["PL · Doppler FFT"]
     D --> C["PL · 2-D CA-CFAR"]
-    C -->|AXI DMA| PS["PS · 검출 결과 판별"]
-    PS -->|UART| PC["PC · 시각화"]
+    C -->|DMA1 · 검출 결과 반환| PS["PS · 검출 좌표 추출"]
+    PS -->|UART 좌표 전송| PC["PC · 시각화"]
 ```
 
-위 그림은 실시간 시연 구성입니다. 이 저장소에 공개한 Vitis와 MATLAB 코드는 PC에서 보드로 **TCP 테스트 데이터**를 보내는 별도 검증 경로를 구현합니다. 실시간 시연의 UDP 수신부와 UART 시각화 프로그램은 공개 소스에 포함되어 있지 않습니다.
+**1단계 · 거리 처리** — PS가 레이더 패킷을 수신하면 DMA0로 입력 데이터를 PL에 보냅니다. 이 단계에서 PL은 Range FFT만 수행하고, DMA0가 결과를 메모리에 다시 저장합니다.
+
+**2단계 · 도플러 처리와 검출** — Range FFT 결과가 메모리에 충분히 쌓이면 DMA1이 한 줄씩 읽어 PL로 전송합니다. PL은 Doppler FFT와 CA-CFAR를 차례로 수행합니다. PS는 DMA1을 통해 검출 결과를 받아 좌표를 추출하고 UART로 PC에 전송합니다.
+
+아래 성능 측정에 사용한 **TCP 일괄 시험**은 실시간 시연과 별도로 진행했습니다. 실시간 시연의 UDP 수신부와 UART 시각화 프로그램은 공개 소스에 포함되어 있지 않습니다.
 
 <a id="rtl"></a>
 
@@ -62,7 +66,7 @@ flowchart TD
 | CA-CFAR 단독 | 84.577 ms | 56.260 ms | **1.50배** |
 | FFT 및 CA-CFAR 전체 | 205.152 ms | 202.034 ms | **1.02배** |
 
-CFAR 단독 실행 시간은 28.317 ms 줄었고 전체 경로에서는 3.118 ms 줄었습니다. 전체 경로에는 PS에서 수행하는 행렬 전치와 두 차례의 DMA 처리도 포함됩니다. 각 구간의 기여도는 개별 계측이 필요합니다.
+CFAR 단독 실행 시간은 28.317 ms 줄었고 전체 경로에서는 3.118 ms 줄었습니다. TCP 일괄 시험의 전체 경로에는 PS의 행렬 전치와 DMA0 및 DMA1 처리도 포함됩니다. 각 구간의 기여도는 개별 계측이 필요합니다.
 
 ### 오경보 확률
 
@@ -94,7 +98,7 @@ CFAR 단독 실행 시간은 28.317 ms 줄었고 전체 경로에서는 3.118 ms
 | [vitis_cfar_solo_test/](./vitis_cfar_solo_test/) | DMA0와 CFAR를 직접 연결하는 단독 시험용 Vitis 코드 |
 | [matlab/project2_pfa_test](./matlab/project2_pfa_test) | 잡음 생성, TCP 송수신, 소프트웨어 기준 연산, 오경보 집계 |
 
-### 검증 데이터 경로
+### TCP 일괄 시험의 데이터 경로
 
 MATLAB이 TCP 클라이언트이고 Zynq가 TCP 서버입니다. 파일명이 `tcp_perf_client.c`여도 이 코드의 보드 쪽은 연결을 기다립니다.
 
@@ -115,5 +119,4 @@ MATLAB이 TCP 클라이언트이고 Zynq가 TCP 서버입니다. 파일명이 `t
 기존 개발 환경은 Eclypse Z7의 Vitis TCP 예제와 lwIP 2.2.0을 사용했습니다. `MacConfig_SgmiiPcs` 링크 오류가 발생하면 BSP의 PHY 설정과 `xemacpsif_physpeed.c`를 확인하세요. 개발 당시 사용한 빈 함수는 특정 환경의 임시 조치로, 실제 PHY 설정이 필요한 환경에서는 정상적인 초기화를 건너뛸 수 있습니다.
 
 </details>
-
 
