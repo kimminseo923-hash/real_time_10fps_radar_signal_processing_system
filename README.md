@@ -109,17 +109,6 @@ CFAR 단독 실행 시간은 28.317 ms 줄었고 전체 경로에서는 3.118 ms
 
 <a id="setup"></a>
 
-## 공개 코드와 검증 환경
-
-위 실시간 시스템은 시연 구성을 설명합니다. 아래 파일은 CA-CFAR RTL과 MATLAB·Vitis 검증에 사용한 소스입니다. 실시간 시스템을 그대로 재현하려면 레이더 통신 및 좌표 출력 펌웨어와 Vivado 설계도 필요합니다.
-
-| 위치 | 역할 |
-| --- | --- |
-| [cfar_full_chain_global_ce_top/](./cfar_full_chain_global_ce_top/) | 전력 계산, 라인 버퍼, 합산, 임계값 판정, DMA 출력에 사용하는 Verilog 모듈 6개 |
-| [vitis_main](./vitis_main) · [tcp_perf_client.c](./tcp_perf_client.c) | FFT 및 CFAR 검증용 데이터 송수신과 DMA 제어 |
-| [vitis_cfar_solo_test/](./vitis_cfar_solo_test/) | DMA0와 CFAR를 직접 연결하는 단독 시험용 Vitis 코드 |
-| [matlab/project2_pfa_test](./matlab/project2_pfa_test) | 잡음 생성, TCP 송수신, 소프트웨어 기준 연산, 오경보 집계 |
-
 ### MATLAB·Vitis 검증 코드의 범위
 
 공개된 검증 코드에서 MATLAB은 보드와 TCP로 시험 데이터를 주고받습니다. 이때 사용한 Vitis 프로그램과 위 실시간 시연 펌웨어는 데이터 경로와 DMA 구성이 다릅니다. CFAR 단독 검증에서는 하드웨어와 MATLAB 기준 연산에 동일한 FFT 결과를 넣어 비교합니다.
