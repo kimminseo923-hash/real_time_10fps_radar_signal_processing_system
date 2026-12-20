@@ -53,7 +53,7 @@ PL에서 DDR로는 두 안테나의 전체 검출 맵을 전송합니다. PS의 
 
 ## CA-CFAR 구조
 
-(./cfar_full_chain_global_ce_top/cfar_full_chain_global_ce_top)은 FFT 결과를 AXI4-Stream으로 받아 각 셀의 전력을 계산합니다. 주변 잡음보다 충분히 강한 셀은 전력값을 출력하고 나머지 셀은 0으로 채웁니다.
+cfar_full_chain_global_ce_top은 FFT 결과를 AXI4-Stream으로 받아 각 셀의 전력을 계산합니다. 주변 잡음보다 충분히 강한 셀은 전력값을 출력하고 나머지 셀은 0으로 채웁니다.
 
 ```mermaid
 flowchart TD
